@@ -135,7 +135,9 @@ test('migration files are ordered deterministically by numeric prefix', () => {
     '003_create_profiles.sql',
     '004_create_user_progress.sql',
     '005_session_refresh_families.sql',
-    '006_google_oauth.sql'
+    '006_google_oauth.sql',
+    '007_oauth_exchanges_without_tokens.sql',
+    '008_oauth_exchange_pkce.sql'
   ]);
   assert.deepEqual([...files].sort((a, b) => a.localeCompare(b, 'en')), files);
 });

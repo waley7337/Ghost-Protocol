@@ -73,12 +73,12 @@ integration('INTEGRATION: schema ownership constraints exist after migrate', asy
          AND tc.table_schema = 'public'
          AND tc.table_name = ANY($1::text[])
        ORDER BY tc.table_name`,
-      [['sessions', 'profiles', 'user_progress']]
+      [['sessions', 'profiles', 'user_progress', 'oauth_exchanges']]
     );
 
     // Ownership: every user-owned table references users(id) and is deleted with the user.
     const ownership = fks.rows.filter((row) => row.column_name === 'user_id');
-    assert.deepEqual(ownership.map((row) => row.table_name).sort(), ['profiles', 'sessions', 'user_progress']);
+    assert.deepEqual(ownership.map((row) => row.table_name).sort(), ['oauth_exchanges', 'profiles', 'sessions', 'user_progress']);
     for (const row of ownership) {
       assert.equal(row.foreign_table_name, 'users');
       assert.equal(row.delete_rule, 'CASCADE');

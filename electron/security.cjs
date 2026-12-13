@@ -168,6 +168,135 @@ function isAuthCallback(url) {
   return parseAuthCallbackUrl(url).ok;
 }
 
+/**
+ * GP-02: Google sign-in flow state for the desktop app (RFC 7636 S256 + client
+ * state, RFC 8252 claimed scheme). Kept in the main process only: the verifier
+ * never reaches the renderer, a URL or a log.
+ *
+ * Only one flow is pending at a time (the latest click wins) and it expires
+ * after GOOGLE_FLOW_TTL_MS. A callback is accepted only if a flow is pending
+ * and its `state` matches; it is then consumed (single use). Unsolicited or
+ * mismatched callbacks are dropped silently and do not cancel the pending flow.
+ */
+const GOOGLE_FLOW_TTL_MS = 10 * 60 * 1000;
+const MAX_EXCHANGE_CODE_LENGTH = 512;
+const ERROR_CODE_PATTERN = /^[a-z_]{1,64}$/;
+
+function constantTimeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const crypto = require('node:crypto');
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function createGoogleSignInFlows({
+  randomBytes = require('node:crypto').randomBytes,
+  now = Date.now,
+  ttlMs = GOOGLE_FLOW_TTL_MS
+} = {}) {
+  const crypto = require('node:crypto');
+  let pending = null;
+
+  function begin() {
+    const verifier = randomBytes(32).toString('base64url');
+    const clientState = randomBytes(16).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(verifier, 'ascii').digest('base64url');
+    pending = { verifier, clientState, startedAt: now() };
+    return { codeChallenge, clientState };
+  }
+
+  function accept(callbackUrl) {
+    const parsed = parseAuthCallbackUrl(callbackUrl);
+    if (!parsed.ok || !pending) return null;
+    if (now() - pending.startedAt > ttlMs) {
+      pending = null;
+      return null;
+    }
+    const url = new URL(parsed.url);
+    const params = new URLSearchParams(url.hash.startsWith('#') ? url.hash.slice(1) : '');
+    if (!constantTimeStringEqual(params.get('state'), pending.clientState)) return null;
+
+    const flow = pending;
+    pending = null;
+    const errorCode = params.get('google_error');
+    if (errorCode) {
+      return { kind: 'error', errorCode: ERROR_CODE_PATTERN.test(errorCode) ? errorCode : 'google_rejected' };
+    }
+    const exchangeCode = params.get('google_exchange');
+    if (!exchangeCode || exchangeCode.length > MAX_EXCHANGE_CODE_LENGTH) {
+      return { kind: 'error', errorCode: 'invalid_exchange_code' };
+    }
+    return { kind: 'exchange', exchangeCode, codeVerifier: flow.verifier };
+  }
+
+  return {
+    begin,
+    accept,
+    hasPending: () => Boolean(pending && now() - pending.startedAt <= ttlMs),
+    cancel: () => {
+      pending = null;
+    }
+  };
+}
+
+/** Start URL built by the main process (the renderer no longer builds it). */
+function buildGoogleStartUrl(apiBaseUrl, { codeChallenge, clientState }) {
+  const url = new URL(`${String(apiBaseUrl).replace(/\/+$/, '')}/auth/google`);
+  url.searchParams.set('platform', 'electron');
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  url.searchParams.set('client_state', clientState);
+  return url.toString();
+}
+
+/**
+ * Redeem a hand-off code from the main process with the flow's verifier.
+ * Returns { ok: true, bundle } with only the fields the renderer needs, or
+ * { ok: false, code } — never throws, never returns the verifier.
+ */
+async function redeemGoogleExchange({ fetchImpl = fetch, apiBaseUrl, exchangeCode, codeVerifier }) {
+  let response;
+  try {
+    response = await fetchImpl(`${String(apiBaseUrl).replace(/\/+$/, '')}/auth/google/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ exchangeCode, codeVerifier })
+    });
+  } catch {
+    return { ok: false, code: 'network_error' };
+  }
+  let json = null;
+  try {
+    json = await response.json();
+  } catch {
+    json = null;
+  }
+  if (!response.ok) {
+    const code = json && typeof json.error === 'string' && ERROR_CODE_PATTERN.test(json.error)
+      ? json.error
+      : 'invalid_exchange_code';
+    return { ok: false, code };
+  }
+  if (
+    !json ||
+    typeof json.accessToken !== 'string' ||
+    typeof json.refreshToken !== 'string' ||
+    !json.user ||
+    typeof json.user !== 'object'
+  ) {
+    return { ok: false, code: 'invalid_exchange_payload' };
+  }
+  return {
+    ok: true,
+    bundle: {
+      accessToken: json.accessToken,
+      refreshToken: json.refreshToken,
+      user: json.user
+    }
+  };
+}
+
 function validateRefreshTokenInput(token) {
   if (token === null || token === undefined || token === '') return null;
   if (typeof token !== 'string') {
@@ -364,8 +493,8 @@ const SECURE_WEB_PREFERENCES = Object.freeze({
 const PRELOAD_API_ALLOWLIST = Object.freeze([
   'apiBaseUrl',
   'authSession',
-  'beginOAuth',
-  'onAuthCallback'
+  'startGoogleSignIn',
+  'onGoogleSignInResult'
 ]);
 
 const IPC_CHANNEL_ALLOWLIST = Object.freeze([
@@ -373,8 +502,8 @@ const IPC_CHANNEL_ALLOWLIST = Object.freeze([
   'auth-session:store',
   'auth-session:load',
   'auth-session:clear',
-  'auth:open-oauth',
-  'auth:callback'
+  'auth:start-google',
+  'auth:google-result'
 ]);
 
 function shouldAllowInAppNavigation(currentUrl, targetUrl) {
@@ -412,6 +541,11 @@ module.exports = {
   isAllowedExternalHttpsUrl,
   isAllowedOAuthStartUrl,
   parseAuthCallbackUrl,
+  GOOGLE_FLOW_TTL_MS,
+  createGoogleSignInFlows,
+  buildGoogleStartUrl,
+  redeemGoogleExchange,
+  constantTimeStringEqual,
   isAuthCallback,
   validateRefreshTokenInput,
   isSecurePersistenceAvailable,

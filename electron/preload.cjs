@@ -22,13 +22,15 @@ contextBridge.exposeInMainWorld(
       load: () => ipcRenderer.invoke('auth-session:load'),
       clear: () => ipcRenderer.invoke('auth-session:clear')
     }),
-    beginOAuth: (url) => ipcRenderer.invoke('auth:open-oauth', url),
-    onAuthCallback: (callback) => {
-      const listener = (_event, url) => {
-        if (typeof callback === 'function') callback(url);
+    // GP-02: the main process holds the PKCE verifier and redeems the code;
+    // the renderer only starts the flow and receives the resulting session.
+    startGoogleSignIn: () => ipcRenderer.invoke('auth:start-google'),
+    onGoogleSignInResult: (callback) => {
+      const listener = (_event, result) => {
+        if (typeof callback === 'function') callback(result);
       };
-      ipcRenderer.on('auth:callback', listener);
-      return () => ipcRenderer.removeListener('auth:callback', listener);
+      ipcRenderer.on('auth:google-result', listener);
+      return () => ipcRenderer.removeListener('auth:google-result', listener);
     }
   })
 );
