@@ -104,6 +104,54 @@ function hashExchangeCode(code) {
   return crypto.createHash('sha256').update(code, 'utf8').digest('hex');
 }
 
+// RFC 7636 §4.1 / §4.2: verifier is 43-128 unreserved characters; an S256
+// challenge is base64url(sha256(verifier)) without padding, i.e. 43 characters.
+const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
+const S256_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+// Opaque value chosen by the client and echoed back in the redirect fragment.
+const CLIENT_STATE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+
+function pkceS256(verifier) {
+  return crypto.createHash('sha256').update(verifier, 'ascii').digest('base64url');
+}
+
+function badPkceRequest(message) {
+  return new AppError(message, { status: 400, code: 'invalid_pkce_request' });
+}
+
+/**
+ * GP-02: validate the client's PKCE challenge and state at the start of the flow.
+ * Returns { codeChallenge, clientState } (either may be null only when PKCE is
+ * not required). `plain` is never accepted.
+ */
+function validatePkceStart(config, { codeChallenge, codeChallengeMethod, clientState } = {}) {
+  const required = config.googlePkceRequired !== false;
+  const hasChallenge = typeof codeChallenge === 'string' && codeChallenge !== '';
+  if (!hasChallenge) {
+    if (required) throw badPkceRequest('code_challenge is required');
+    if (codeChallengeMethod) throw badPkceRequest('code_challenge_method without code_challenge');
+    return { codeChallenge: null, clientState: null };
+  }
+  if (codeChallengeMethod !== 'S256') {
+    throw badPkceRequest('code_challenge_method must be S256');
+  }
+  if (!S256_CHALLENGE_PATTERN.test(codeChallenge)) {
+    throw badPkceRequest('code_challenge is malformed');
+  }
+  if (typeof clientState !== 'string' || !CLIENT_STATE_PATTERN.test(clientState)) {
+    throw badPkceRequest('client_state is required with PKCE');
+  }
+  return { codeChallenge, clientState };
+}
+
+function verifierMatchesChallenge(verifier, challenge) {
+  if (typeof verifier !== 'string' || !CODE_VERIFIER_PATTERN.test(verifier)) return false;
+  if (typeof challenge !== 'string' || !S256_CHALLENGE_PATTERN.test(challenge)) return false;
+  const expected = Buffer.from(challenge, 'ascii');
+  const actual = Buffer.from(pkceS256(verifier), 'ascii');
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
 function resolveReturnTo(config, { returnTo, platform } = {}) {
   if (platform === 'electron') {
     return ELECTRON_RETURN;
@@ -158,16 +206,27 @@ function buildGoogleAuthorizeUrl(config, state, { nonce } = {}) {
   return `${GOOGLE_AUTH_URL}?${params.toString()}`;
 }
 
-async function startGoogleOAuth(config, { returnTo, platform } = {}) {
+async function startGoogleOAuth(
+  config,
+  { returnTo, platform, codeChallenge, codeChallengeMethod, clientState } = {}
+) {
   requireGoogleConfig(config);
+  const pkce = validatePkceStart(config, { codeChallenge, codeChallengeMethod, clientState });
   const resolvedReturnTo = resolveReturnTo(config, { returnTo, platform });
   const nonce = crypto.randomBytes(24).toString('base64url');
-  const state = await signOAuthState(config, {
+  const statePayload = {
     typ: 'google_oauth_state',
     nonce,
     returnTo: resolvedReturnTo,
     platform: platform === 'electron' ? 'electron' : 'web'
-  });
+  };
+  // The signed state carries the public challenge and the client's state back
+  // to the callback. Neither is secret; the verifier never leaves the client.
+  if (pkce.codeChallenge) {
+    statePayload.cc = pkce.codeChallenge;
+    statePayload.cs = pkce.clientState;
+  }
+  const state = await signOAuthState(config, statePayload);
   return {
     url: buildGoogleAuthorizeUrl(config, state, { nonce }),
     returnTo: resolvedReturnTo
@@ -474,7 +533,7 @@ async function maybeSeedGoogleProfile(pool, userId, identity) {
  */
 const EXCHANGE_CLEANUP_GRACE_SECONDS = 300;
 
-async function storeExchangeCode(pool, { userId }) {
+async function storeExchangeCode(pool, { userId, codeChallenge = null }) {
   const code = crypto.randomBytes(32).toString('base64url');
   const codeHash = hashExchangeCode(code);
   const expiresAt = new Date(Date.now() + EXCHANGE_TTL_SECONDS * 1000);
@@ -486,9 +545,9 @@ async function storeExchangeCode(pool, { userId }) {
   );
   await query(
     pool,
-    `INSERT INTO oauth_exchanges (code_hash, user_id, expires_at)
-     VALUES ($1, $2, $3)`,
-    [codeHash, userId, expiresAt.toISOString()]
+    `INSERT INTO oauth_exchanges (code_hash, user_id, code_challenge, expires_at)
+     VALUES ($1, $2, $3, $4)`,
+    [codeHash, userId, codeChallenge, expiresAt.toISOString()]
   );
   return code;
 }
@@ -505,7 +564,12 @@ function invalidExchangeCode() {
  * it, so a code can be redeemed at most once even under concurrent requests,
  * and nothing is left behind. Only then is a session created.
  */
-async function consumeExchangeCode(pool, config, code, { userAgent = null, ipAddress = null } = {}) {
+async function consumeExchangeCode(
+  pool,
+  config,
+  code,
+  { codeVerifier = null, userAgent = null, ipAddress = null } = {}
+) {
   if (typeof code !== 'string' || !code || code.length > 512) {
     throw new AppError('Invalid Google exchange code', {
       status: 400,
@@ -519,11 +583,21 @@ async function consumeExchangeCode(pool, config, code, { userAgent = null, ipAdd
      WHERE code_hash = $1
        AND expires_at > now()
        AND user_id IS NOT NULL
-     RETURNING user_id`,
+     RETURNING user_id, code_challenge`,
     [codeHash]
   );
   const row = result.rows[0];
   if (!row) throw invalidExchangeCode();
+
+  // GP-02: the row is already deleted, so a wrong verifier burns the code and
+  // it cannot be retried. A code issued with a challenge always needs the
+  // matching verifier; a code without one is accepted only when PKCE is
+  // explicitly not required (rollback switch).
+  if (row.code_challenge) {
+    if (!verifierMatchesChallenge(codeVerifier, row.code_challenge)) throw invalidExchangeCode();
+  } else if (config.googlePkceRequired !== false) {
+    throw invalidExchangeCode();
+  }
 
   let user;
   try {
@@ -575,13 +649,16 @@ async function completeGoogleOAuth(
   requireGoogleConfig(config);
 
   let returnTo = null;
+  let clientState = null;
   try {
     if (state) {
       const payload = await verifyOAuthState(config, state);
       returnTo = payload.returnTo;
+      clientState = typeof payload.cs === 'string' ? payload.cs : null;
     }
   } catch {
     returnTo = null;
+    clientState = null;
   }
 
   // errorDescription is intentionally unused in redirects (reduce URL leakage).
@@ -591,9 +668,12 @@ async function completeGoogleOAuth(
     if (!returnTo) {
       throw new AppError(message, { status: 400, code: errCode });
     }
+    // Echo the client's state on errors too, so the client can tell an error
+    // for its own flow from an unsolicited one.
     return {
       redirectTo: appendFragmentParams(returnTo, {
-        google_error: errCode
+        google_error: errCode,
+        state: clientState
       })
     };
   };
@@ -641,9 +721,15 @@ async function completeGoogleOAuth(
     const { user } = await findOrCreateGoogleUser(pool, identity);
     await maybeSeedGoogleProfile(pool, user.id, identity);
     // GP-01: no session yet. It is created when the client redeems the code.
-    const exchangeCode = await storeExchangeCode(pool, { userId: user.id });
+    const exchangeCode = await storeExchangeCode(pool, {
+      userId: user.id,
+      codeChallenge: typeof statePayload.cc === 'string' ? statePayload.cc : null
+    });
     return {
-      redirectTo: appendFragmentParams(returnTo, { google_exchange: exchangeCode })
+      redirectTo: appendFragmentParams(returnTo, {
+        google_exchange: exchangeCode,
+        state: clientState
+      })
     };
   } catch (err) {
     const codeName = err instanceof AppError ? err.code : 'google_signin_failed';
@@ -662,6 +748,9 @@ module.exports = {
   consumeExchangeCode,
   storeExchangeCode,
   EXCHANGE_TTL_SECONDS,
+  pkceS256,
+  validatePkceStart,
+  verifierMatchesChallenge,
   findOrCreateGoogleUser,
   exchangeCodeWithGoogle,
   verifyGoogleIdToken,
