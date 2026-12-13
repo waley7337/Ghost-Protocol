@@ -50,7 +50,7 @@ See `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/THREAT_MODEL.md`, and Phas
 
 ## Stack
 
-- **Desktop:** Electron 37, context-isolated renderer, electron-builder
+- **Desktop:** Electron 45, context-isolated renderer, electron-builder
 - **Web:** Static SPA (`index.html` + `assets/`), Vercel production at `https://ghost-protocol-pi.vercel.app`
 - **API:** Node.js HTTP server under `backend/` on Railway (`https://ghost-protocol-production-f7ef.up.railway.app`)
 - **DB:** Railway PostgreSQL

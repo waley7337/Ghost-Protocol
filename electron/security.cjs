@@ -183,6 +183,9 @@ function validateRefreshTokenInput(token) {
  * Determine whether Electron safeStorage is acceptable for persistence.
  * Rejects Linux basic_text (not OS-secret-store backed).
  * Unit tests inject safeStorage; they do not prove Keychain/DPAPI.
+ *
+ * Synchronous check, kept for callers and for Electron versions without the
+ * asynchronous API. The credential store uses isSecurePersistenceAvailableAsync.
  */
 function isSecurePersistenceAvailable(safeStorage) {
   if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function') {
@@ -193,6 +196,11 @@ function isSecurePersistenceAvailable(safeStorage) {
   } catch {
     return false;
   }
+  if (!isBackendAcceptable(safeStorage)) return false;
+  return typeof safeStorage.encryptString === 'function' && typeof safeStorage.decryptString === 'function';
+}
+
+function isBackendAcceptable(safeStorage) {
   if (typeof safeStorage.getSelectedStorageBackend === 'function') {
     try {
       const backend = safeStorage.getSelectedStorageBackend();
@@ -200,10 +208,53 @@ function isSecurePersistenceAvailable(safeStorage) {
         return false;
       }
     } catch {
-      // Older Electron without backend introspection: rely on isEncryptionAvailable.
+      // Older Electron without backend introspection: rely on the availability check.
     }
   }
-  return typeof safeStorage.encryptString === 'function' && typeof safeStorage.decryptString === 'function';
+  return true;
+}
+
+/**
+ * True when the asynchronous safeStorage API exists (Electron 45+). The
+ * synchronous methods are deprecated in 45 and removed in 46, so the store
+ * prefers the asynchronous ones whenever they are present.
+ */
+function hasAsyncSafeStorage(safeStorage) {
+  return Boolean(
+    safeStorage &&
+      typeof safeStorage.isAsyncEncryptionAvailable === 'function' &&
+      typeof safeStorage.encryptStringAsync === 'function' &&
+      typeof safeStorage.decryptStringAsync === 'function'
+  );
+}
+
+async function isSecurePersistenceAvailableAsync(safeStorage) {
+  if (!hasAsyncSafeStorage(safeStorage)) {
+    return isSecurePersistenceAvailable(safeStorage);
+  }
+  try {
+    if (!(await safeStorage.isAsyncEncryptionAvailable())) return false;
+  } catch {
+    return false;
+  }
+  return isBackendAcceptable(safeStorage);
+}
+
+async function encryptWith(safeStorage, plain) {
+  if (hasAsyncSafeStorage(safeStorage)) return safeStorage.encryptStringAsync(plain);
+  return safeStorage.encryptString(plain);
+}
+
+/** Returns { plain, shouldReEncrypt }. */
+async function decryptWith(safeStorage, cipher) {
+  if (hasAsyncSafeStorage(safeStorage)) {
+    const out = await safeStorage.decryptStringAsync(cipher);
+    if (out && typeof out === 'object') {
+      return { plain: out.result, shouldReEncrypt: Boolean(out.shouldReEncrypt) };
+    }
+    return { plain: out, shouldReEncrypt: false };
+  }
+  return { plain: safeStorage.decryptString(cipher), shouldReEncrypt: false };
 }
 
 function encodeCipherPayload(buffer) {
@@ -251,19 +302,19 @@ function createCredentialStore({
     }
   }
 
-  function store(token) {
+  async function store(token) {
     const validated = validateRefreshTokenInput(token);
     if (!validated) {
       unlinkQuiet();
       return true;
     }
-    if (!isSecurePersistenceAvailable(safeStorage)) {
+    if (!(await isSecurePersistenceAvailableAsync(safeStorage))) {
       unlinkQuiet();
       throw createSessionError(SESSION_STORAGE_FAILED);
     }
     let encrypted;
     try {
-      encrypted = safeStorage.encryptString(validated);
+      encrypted = await encryptWith(safeStorage, validated);
     } catch {
       unlinkQuiet();
       throw createSessionError(SESSION_STORAGE_FAILED);
@@ -281,7 +332,7 @@ function createCredentialStore({
     return true;
   }
 
-  function load() {
+  async function load() {
     const raw = readRaw();
     if (!raw) return null;
 
@@ -294,11 +345,11 @@ function createCredentialStore({
     // Legacy Phase 5 plaintext envelope — never keep plaintext on disk.
     if (typeof parsed.refreshToken === 'string' && parsed.refreshToken) {
       unlinkQuiet();
-      if (!isSecurePersistenceAvailable(safeStorage)) {
+      if (!(await isSecurePersistenceAvailableAsync(safeStorage))) {
         return null;
       }
       try {
-        store(parsed.refreshToken);
+        await store(parsed.refreshToken);
         return parsed.refreshToken;
       } catch {
         unlinkQuiet();
@@ -316,23 +367,33 @@ function createCredentialStore({
       return null;
     }
 
-    if (!isSecurePersistenceAvailable(safeStorage)) {
+    if (!(await isSecurePersistenceAvailableAsync(safeStorage))) {
       // Do not leave undecryptable material; force re-login.
       unlinkQuiet();
       throw createSessionError(SESSION_UNAVAILABLE);
     }
 
+    let decrypted;
     try {
-      const plain = safeStorage.decryptString(decodeCipherPayload(parsed.ciphertext));
-      if (typeof plain !== 'string' || !plain) {
-        unlinkQuiet();
-        return null;
-      }
-      return plain;
+      decrypted = await decryptWith(safeStorage, decodeCipherPayload(parsed.ciphertext));
     } catch {
       unlinkQuiet();
       throw createSessionError(SESSION_UNAVAILABLE);
     }
+    const plain = decrypted.plain;
+    if (typeof plain !== 'string' || !plain) {
+      unlinkQuiet();
+      return null;
+    }
+    if (decrypted.shouldReEncrypt) {
+      // OS key rotated: re-encrypt with the current key; keep the session on failure.
+      try {
+        await store(plain);
+      } catch {
+        // The old ciphertext is still decryptable; leave it in place.
+      }
+    }
+    return plain;
   }
 
   function clear() {
@@ -345,7 +406,7 @@ function createCredentialStore({
     store,
     load,
     clear,
-    isSecurePersistenceAvailable: () => isSecurePersistenceAvailable(safeStorage)
+    isSecurePersistenceAvailable: () => isSecurePersistenceAvailableAsync(safeStorage)
   };
 }
 
@@ -415,6 +476,7 @@ module.exports = {
   isAuthCallback,
   validateRefreshTokenInput,
   isSecurePersistenceAvailable,
+  isSecurePersistenceAvailableAsync,
   createCredentialStore,
   shouldAllowInAppNavigation
 };
