@@ -4,9 +4,10 @@
 #   client  - Electron desktop + web client (root package.json)
 #   backend - Node.js API (backend/package.json) against a real PostgreSQL
 #
-# Node 22 is used because it is what actually runs this code: Electron 37 embeds
-# Node 22, the backend declares "node": ">=22", and electron-builder 26 loads an
-# ESM-only dependency (@noble/hashes 2.x) with require(), which Node 18 cannot do.
+# Node 22 is used for the tool chain and the backend: the backend declares
+# "node": ">=22", and electron-builder 26 needs Node >= 20.19 (it loads ESM-only
+# dependencies with require()). The desktop app itself runs on the Node bundled
+# inside Electron (Electron 45 embeds Node 24), not on this runner's Node.
 # See docs/case-studies/CS-01-ci-electron-packaging.md.
 
 name: Node.js CI
