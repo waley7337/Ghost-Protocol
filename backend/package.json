@@ -2,14 +2,16 @@
   "name": "ghost-protocol-backend",
   "version": "0.5.0",
   "private": true,
-  "description": "Ghost Protocol API — auth + user-scoped profile/progress (Phase 5 client wired)",
+  "description": "Ghost Protocol API \u2014 auth + user-scoped profile/progress (Phase 5 client wired)",
   "main": "src/app.js",
   "type": "commonjs",
   "scripts": {
     "start": "node src/app.js",
     "test": "node --test tests/**/*.test.js",
     "db:migrate": "node src/db/migrate.js up",
-    "db:status": "node src/db/migrate.js status"
+    "db:status": "node src/db/migrate.js status",
+    "demo:provision": "node scripts/demo-account.js provision",
+    "demo:reset": "node scripts/demo-account.js reset"
   },
   "engines": {
     "node": ">=22"
