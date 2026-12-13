@@ -67,6 +67,21 @@ app.on('open-url', (event, url) => {
   forwardAuthCallback(url);
 });
 
+/**
+ * Every new-window request is denied in-app. Only an exact allow-listed https
+ * host is opened in the system browser, and only with the normalised URL
+ * (never the raw renderer string). GP-03.
+ */
+function denyWindowOpenAndMaybeOpenExternally({ url }) {
+  const href = security.normalizeAllowedExternalUrl(url);
+  if (href) {
+    void shell.openExternal(href);
+  } else if (!app.isPackaged) {
+    console.warn('Blocked external open request');
+  }
+  return { action: 'deny' };
+}
+
 function installContentSecurityPolicy() {
   const policy = security.buildContentSecurityPolicy(apiBaseUrl);
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
@@ -105,12 +120,7 @@ function createWindow() {
     }
   });
 
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (security.isAllowedExternalHttpsUrl(url)) {
-      void shell.openExternal(url);
-    }
-    return { action: 'deny' };
-  });
+  window.webContents.setWindowOpenHandler(denyWindowOpenAndMaybeOpenExternally);
 
   window.webContents.on('will-navigate', (event, url) => {
     if (!security.shouldAllowInAppNavigation(window.webContents.getURL(), url)) {
@@ -221,12 +231,7 @@ app.on('window-all-closed', () => {
 
 app.on('web-contents-created', (_event, contents) => {
   contents.on('will-attach-webview', (event) => event.preventDefault());
-  contents.setWindowOpenHandler(({ url }) => {
-    if (security.isAllowedExternalHttpsUrl(url)) {
-      void shell.openExternal(url);
-    }
-    return { action: 'deny' };
-  });
+  contents.setWindowOpenHandler(denyWindowOpenAndMaybeOpenExternally);
   contents.on('will-navigate', (event, url) => {
     if (!security.shouldAllowInAppNavigation(contents.getURL(), url)) {
       event.preventDefault();
