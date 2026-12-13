@@ -19,6 +19,7 @@ const {
   completeGoogleOAuth,
   consumeExchangeCode
 } = require('../services/googleOAuth');
+const { pruneDemoSessions } = require('../services/demo');
 
 function tokenResponse(bundle) {
   const body = {
@@ -53,7 +54,7 @@ function parseQuery(req) {
   }
 }
 
-function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetchImpl }) {
+function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetchImpl, isDemoUser = async () => false }) {
   return {
     async register(req, res) {
       if (rateLimitAuth && !rateLimitAuth(req, res, clientIp)) return;
@@ -91,6 +92,10 @@ function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetch
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
           ipAddress: clientIp(req, { trustProxy: config.trustProxy })
         });
+        if (result.user && (await isDemoUser(result.user.id))) {
+          // Shared demo credentials: keep only the newest sign-ins active.
+          await pruneDemoSessions(pool, result.user.id, config.demoMaxSessions);
+        }
         sendJson(res, 200, tokenResponse(result));
       } catch (error) {
         if (error.code === 'payload_too_large') {

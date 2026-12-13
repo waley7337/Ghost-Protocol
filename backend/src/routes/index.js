@@ -7,6 +7,7 @@ const { createRequireAuth } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const { createAuthHandlers } = require('./auth');
 const { createMeHandlers } = require('./me');
+const { createDemoPolicy } = require('../services/demo');
 const { requireAuthSecrets, ConfigError } = require('../config');
 const { logUnexpectedError } = require('../errors');
 
@@ -59,18 +60,32 @@ function createRequestListener(config, dependencies = {}) {
       keyPrefix: 'auth'
     });
 
+  const demoPolicy = createDemoPolicy({ config, getPool: poolFactory });
+  const isDemoUser = dependencies.isDemoUser || demoPolicy.isDemoUser;
+  const demoWriteLimit =
+    dependencies.demoWriteLimit ||
+    createRateLimiter({
+      windowMs: config.demoWriteRateLimitWindowMs,
+      max: config.demoWriteRateLimitMax,
+      keyPrefix: 'demo-write',
+      message: 'Too many saves from the demo account. Try again later.'
+    });
+
   const auth = createAuthHandlers({
     config,
     getPool: poolFactory,
     requireAuth,
     rateLimitAuth,
-    fetchImpl: dependencies.fetchImpl
+    fetchImpl: dependencies.fetchImpl,
+    isDemoUser
   });
 
   const me = createMeHandlers({
     config,
     getPool: poolFactory,
-    requireAuth
+    requireAuth,
+    isDemoUser,
+    demoWriteLimit
   });
 
   return async function requestListener(req, res) {

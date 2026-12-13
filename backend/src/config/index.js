@@ -70,8 +70,22 @@ function loadConfig(env = process.env) {
     authRateLimitMax: parsePositiveInt(env.AUTH_RATE_LIMIT_MAX, 20),
     trustProxy: env.TRUST_PROXY === 'true',
     jsonBodyLimitBytes: parsePositiveInt(env.JSON_BODY_LIMIT_BYTES, 16 * 1024),
-    progressBodyLimitBytes: parsePositiveInt(env.PROGRESS_BODY_LIMIT_BYTES, 65_536)
+    progressBodyLimitBytes: parsePositiveInt(env.PROGRESS_BODY_LIMIT_BYTES, 65_536),
+    // Least-privilege demo accounts (see services/demo.js). Empty = no demo accounts.
+    demoAccountEmails: parseDemoEmails(env.DEMO_ACCOUNT_EMAILS),
+    demoMaxSessions: parsePositiveInt(env.DEMO_MAX_SESSIONS, 10),
+    demoWriteRateLimitWindowMs: parsePositiveInt(env.DEMO_WRITE_RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000),
+    demoWriteRateLimitMax: parsePositiveInt(env.DEMO_WRITE_RATE_LIMIT_MAX, 60)
   });
+}
+
+function parseDemoEmails(raw) {
+  if (!raw) return Object.freeze([]);
+  const emails = String(raw)
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value.length > 0 && value.includes('@'));
+  return Object.freeze([...new Set(emails)]);
 }
 
 function isGoogleOAuthConfigured(config) {
@@ -132,5 +146,6 @@ module.exports = {
   requireAuthSecrets,
   assertProductionConfig,
   isGoogleOAuthConfigured,
+  parseDemoEmails,
   parsePort
 };

@@ -12,7 +12,8 @@ function createRateLimiter({
   windowMs,
   max,
   trustProxy = false,
-  keyPrefix = 'auth'
+  keyPrefix = 'auth',
+  message = 'Too many authentication attempts. Try again later.'
 } = {}) {
   const hits = new Map();
 
@@ -41,7 +42,7 @@ function createRateLimiter({
     if (current.count > max) {
       sendJson(res, 429, {
         error: 'rate_limited',
-        message: 'Too many authentication attempts. Try again later.'
+        message
       });
       return false;
     }
