@@ -249,12 +249,65 @@ test('navigation policy blocks unexpected targets', () => {
   assert.equal(security.shouldAllowInAppNavigation(current, 'file:///etc/passwd'), false);
 });
 
-test('external URL policy allows https only', () => {
-  assert.equal(security.isAllowedExternalHttpsUrl('https://example.com/docs'), true);
-  assert.equal(security.isAllowedExternalHttpsUrl('http://example.com'), false);
-  assert.equal(security.isAllowedExternalHttpsUrl('javascript:alert(1)'), false);
-  assert.equal(security.isAllowedExternalHttpsUrl('file:///tmp/x'), false);
-  assert.equal(security.isAllowedExternalHttpsUrl('https://user:pass@example.com'), false);
+test('GP-03: external URL policy denies everything with the shipped (empty) allowlist', () => {
+  assert.deepEqual(security.EXTERNAL_HOST_ALLOWLIST, []);
+  assert.ok(Object.isFrozen(security.EXTERNAL_HOST_ALLOWLIST));
+  for (const url of [
+    'https://example.com/docs',
+    'https://accounts.google.com/',
+    'http://example.com',
+    'javascript:alert(1)',
+    'file:///tmp/x',
+    'https://user:pass@example.com'
+  ]) {
+    assert.equal(security.normalizeAllowedExternalUrl(url), null, url);
+  }
+});
+
+test('GP-03: external URL policy requires an exact allow-listed https host', () => {
+  const list = ['docs.example.org'];
+  const allow = (url) => security.normalizeAllowedExternalUrl(url, list);
+  assert.equal(allow('https://docs.example.org/x'), 'https://docs.example.org/x');
+  assert.equal(allow('https://DOCS.EXAMPLE.ORG/x'), 'https://docs.example.org/x');
+  assert.equal(allow('https://docs.example.org./x'), 'https://docs.example.org/x');
+  assert.equal(allow('https://docs.example.org:443/x'), 'https://docs.example.org/x');
+  for (const url of [
+    'https://docs.example.org.evil.com/',
+    'https://evil.com/docs.example.org',
+    'https://evil.com?u=https://docs.example.org',
+    'https://sub.docs.example.org/',
+    'https://docs.example.org@evil.com/',
+    'https://evil.com@docs.example.org/',
+    'https://docs.example.org:8443/',
+    'http://docs.example.org/',
+    'https://127.0.0.1/',
+    'https://2130706433/',
+    'https://[::1]/',
+    'https://xn--dcs-example-9db.org/',
+    'docs.example.org',
+    'https://docs.example.org/' + 'a'.repeat(5000)
+  ]) {
+    assert.equal(allow(url), null, url);
+  }
+});
+
+test('GP-03: punycode host is allowed only when listed exactly', () => {
+  const host = 'xn--bcher-kva.example';
+  assert.equal(security.normalizeAllowedExternalUrl(`https://${host}/`, [host]), `https://${host}/`);
+  assert.equal(security.normalizeAllowedExternalUrl(`https://${host}/`, ['bücher.example.org']), null);
+});
+
+test('GP-03: main process opens only the normalised href and always denies the window', () => {
+  const main = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'electron', 'main.cjs'),
+    'utf8'
+  );
+  assert.doesNotMatch(main, /isAllowedExternalHttpsUrl/);
+  // The only raw-URL openExternal left is the OAuth start, guarded by isAllowedOAuthStartUrl.
+  assert.doesNotMatch(main, /void shell\.openExternal\(url\)/);
+  assert.match(main, /normalizeAllowedExternalUrl\(url\)/);
+  assert.match(main, /shell\.openExternal\(href\)/);
+  assert.equal((main.match(/setWindowOpenHandler\(denyWindowOpenAndMaybeOpenExternally\)/g) || []).length, 2);
 });
 
 test('OAuth start URL allowlist is limited to API /auth/google', () => {

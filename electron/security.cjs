@@ -88,18 +88,41 @@ function buildContentSecurityPolicy(apiBaseUrl) {
   ].join('; ');
 }
 
-function isAllowedExternalHttpsUrl(url) {
-  if (typeof url !== 'string' || !url) return false;
-  if (url.length > 4096) return false;
+/**
+ * GP-03: hosts the app may open in the system browser. Exact names only, no
+ * suffix or wildcard matching. Empty on purpose: the app links to no external
+ * site today. A feature that needs a link adds that exact host here, with a test.
+ */
+const EXTERNAL_HOST_ALLOWLIST = Object.freeze([]);
+
+const IPV4_LITERAL = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+/**
+ * Validate a URL a renderer asked to open externally (window.open, target=_blank).
+ * Returns the normalised href to pass to shell.openExternal, or null to deny.
+ * Requires https, the default port, no user-info, no IP literal, and an exact
+ * allow-listed host (lower-cased, one trailing dot removed). Punycode (xn--)
+ * hosts are allowed only when that exact name is listed.
+ */
+function normalizeAllowedExternalUrl(url, allowlist = EXTERNAL_HOST_ALLOWLIST) {
+  if (typeof url !== 'string' || !url || url.length > 4096) return null;
+  if (!Array.isArray(allowlist) || allowlist.length === 0) return null;
   let parsed;
   try {
     parsed = new URL(url);
   } catch {
-    return false;
+    return null;
   }
-  if (parsed.protocol !== 'https:') return false;
-  if (parsed.username || parsed.password) return false;
-  return true;
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port) return null;
+  let host = parsed.hostname.toLowerCase();
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host || host.startsWith('[') || IPV4_LITERAL.test(host)) return null;
+  const allowed = new Set(allowlist.map((entry) => String(entry).toLowerCase()));
+  if (!allowed.has(host)) return null;
+  parsed.hostname = host;
+  return parsed.href;
 }
 
 /**
@@ -409,7 +432,8 @@ module.exports = {
   assertApiBaseUrlAllowed,
   resolveApiBaseUrlFromEnv,
   buildContentSecurityPolicy,
-  isAllowedExternalHttpsUrl,
+  EXTERNAL_HOST_ALLOWLIST,
+  normalizeAllowedExternalUrl,
   isAllowedOAuthStartUrl,
   parseAuthCallbackUrl,
   isAuthCallback,
