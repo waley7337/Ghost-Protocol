@@ -48,6 +48,12 @@ async function createGoogleUser(pool) {
   return result.rows[0].id;
 }
 
+function pkcePair() {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
 async function countSessions(pool, userId) {
   const result = await query(pool, 'SELECT count(*)::int AS n FROM sessions WHERE user_id = $1', [userId]);
   return result.rows[0].n;
@@ -59,7 +65,8 @@ integration('INTEGRATION GP-01: stored hand-off row holds no token material and 
     await applyMigrations({ config, pool, logger: { log() {} } });
     const userId = await createGoogleUser(pool);
 
-    const code = await storeExchangeCode(pool, { userId });
+    const pkce = pkcePair();
+    const code = await storeExchangeCode(pool, { userId, codeChallenge: pkce.challenge });
     const stored = await query(
       pool,
       'SELECT code_hash, bundle_json, user_id FROM oauth_exchanges WHERE code_hash = $1',
@@ -71,7 +78,10 @@ integration('INTEGRATION GP-01: stored hand-off row holds no token material and 
     assert.notEqual(stored.rows[0].code_hash, code);
     assert.equal(await countSessions(pool, userId), 0, 'no session before redemption');
 
-    const bundle = await consumeExchangeCode(pool, config, code, { userAgent: 'gp01-test' });
+    const bundle = await consumeExchangeCode(pool, config, code, {
+      codeVerifier: pkce.verifier,
+      userAgent: 'gp01-test'
+    });
     assert.ok(bundle.accessToken);
     assert.ok(bundle.refreshToken);
     assert.equal(bundle.user.id, userId);
@@ -83,7 +93,7 @@ integration('INTEGRATION GP-01: stored hand-off row holds no token material and 
     assert.equal(left.rows[0].n, 0);
 
     await assert.rejects(
-      () => consumeExchangeCode(pool, config, code),
+      () => consumeExchangeCode(pool, config, code, { codeVerifier: pkce.verifier }),
       (error) => error.code === 'invalid_exchange_code'
     );
     assert.equal(await countSessions(pool, userId), 1);
@@ -97,10 +107,11 @@ integration('INTEGRATION GP-01: concurrent redemptions of one code create exactl
   try {
     await applyMigrations({ config, pool, logger: { log() {} } });
     const userId = await createGoogleUser(pool);
-    const code = await storeExchangeCode(pool, { userId });
+    const pkce = pkcePair();
+    const code = await storeExchangeCode(pool, { userId, codeChallenge: pkce.challenge });
 
     const results = await Promise.allSettled(
-      Array.from({ length: 8 }, () => consumeExchangeCode(pool, config, code))
+      Array.from({ length: 8 }, () => consumeExchangeCode(pool, config, code, { codeVerifier: pkce.verifier }))
     );
     const fulfilled = results.filter((r) => r.status === 'fulfilled');
     const rejected = results.filter((r) => r.status === 'rejected');
@@ -195,7 +206,7 @@ integration('INTEGRATION GP-01: migration 007 revokes families whose tokens were
     );
 
     const applied = await applyMigrations({ config, pool: scoped, migrationsDir, logger: { log() {} } });
-    assert.deepEqual(applied.newlyApplied, ['007_oauth_exchanges_without_tokens.sql']);
+    assert.deepEqual(applied.newlyApplied, ['007_oauth_exchanges_without_tokens.sql', '008_oauth_exchange_pkce.sql']);
 
     const rows = await scoped.query('SELECT count(*)::int AS n FROM oauth_exchanges');
     assert.equal(rows.rows[0].n, 0, 'legacy plain-text rows purged');
@@ -219,5 +230,32 @@ integration('INTEGRATION GP-01: migration 007 revokes families whose tokens were
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);
     await admin.end();
     fs.rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+integration('INTEGRATION GP-02: code bound to one verifier cannot be redeemed with another, and is burned', async () => {
+  const pool = createPool(config);
+  try {
+    await applyMigrations({ config, pool, logger: { log() {} } });
+    const userId = await createGoogleUser(pool);
+    const owner = pkcePair();
+    const other = pkcePair();
+    const code = await storeExchangeCode(pool, { userId, codeChallenge: owner.challenge });
+    const stored = await query(pool, 'SELECT code_challenge FROM oauth_exchanges WHERE code_hash = $1', [
+      hashExchangeCode(code)
+    ]);
+    assert.equal(stored.rows[0].code_challenge, owner.challenge);
+
+    await assert.rejects(
+      () => consumeExchangeCode(pool, config, code, { codeVerifier: other.verifier }),
+      (error) => error.code === 'invalid_exchange_code'
+    );
+    await assert.rejects(
+      () => consumeExchangeCode(pool, config, code, { codeVerifier: owner.verifier }),
+      (error) => error.code === 'invalid_exchange_code'
+    );
+    assert.equal(await countSessions(pool, userId), 0);
+  } finally {
+    await pool.end();
   }
 });
