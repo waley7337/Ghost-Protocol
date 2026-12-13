@@ -53,7 +53,7 @@ function parseQuery(req) {
   }
 }
 
-function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetchImpl }) {
+function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetchImpl, googleJwks }) {
   return {
     async register(req, res) {
       if (rateLimitAuth && !rateLimitAuth(req, res, clientIp)) return;
@@ -184,8 +184,7 @@ function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetch
           error: params.get('error') || undefined,
           errorDescription: params.get('error_description') || undefined,
           fetchImpl,
-          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
-          ipAddress: clientIp(req, { trustProxy: config.trustProxy })
+          jwks: googleJwks
         });
         sendRedirect(res, result.redirectTo);
       } catch (error) {
@@ -198,7 +197,10 @@ function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetch
       try {
         const body = await readJsonBody(req, { limitBytes: config.jsonBodyLimitBytes });
         const pool = getPool();
-        const bundle = await consumeExchangeCode(pool, body.exchangeCode || body.code);
+        const bundle = await consumeExchangeCode(pool, config, body.exchangeCode || body.code, {
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+          ipAddress: clientIp(req, { trustProxy: config.trustProxy })
+        });
         sendJson(res, 200, bundle);
       } catch (error) {
         if (error.code === 'payload_too_large') {
