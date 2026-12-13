@@ -13,6 +13,7 @@ const {
   signOAuthState,
   completeGoogleOAuth,
   consumeExchangeCode,
+  storeExchangeCode,
   hashExchangeCode,
   verifyGoogleIdToken,
   buildGoogleAuthorizeUrl,
@@ -61,8 +62,11 @@ function createMemoryPool() {
   let userSeq = 0;
   let sessionSeq = 0;
 
+  const statements = [];
+
   async function exec(text, params = []) {
     const sql = text.replace(/\s+/g, ' ').trim();
+    statements.push({ sql, params });
     if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
 
     if (sql.startsWith('INSERT INTO users (email, password_hash, email_verified, google_sub)')) {
@@ -181,24 +185,36 @@ function createMemoryPool() {
       return { rows: [row] };
     }
 
-    if (sql.startsWith('INSERT INTO oauth_exchanges')) {
-      const [codeHash, bundleJson, expiresAt] = params;
+    if (sql.startsWith('DELETE FROM oauth_exchanges WHERE expires_at < now()')) {
+      const graceMs = Number(params[0]) * 1000;
+      for (const [hash, row] of exchanges) {
+        if (new Date(row.expires_at).getTime() < Date.now() - graceMs) exchanges.delete(hash);
+      }
+      return { rows: [] };
+    }
+
+    if (sql.startsWith('INSERT INTO oauth_exchanges (code_hash, user_id, expires_at)')) {
+      const [codeHash, userId, expiresAt] = params;
       exchanges.set(codeHash, {
         code_hash: codeHash,
-        bundle_json: bundleJson,
+        user_id: userId,
         expires_at: expiresAt,
-        consumed_at: null
+        created_at: new Date().toISOString()
       });
       return { rows: [] };
     }
 
-    if (sql.startsWith('UPDATE oauth_exchanges')) {
+    if (sql.startsWith('DELETE FROM oauth_exchanges WHERE code_hash = $1')) {
       const row = exchanges.get(params[0]);
-      if (!row || row.consumed_at || new Date(row.expires_at).getTime() <= Date.now()) {
+      if (!row || !row.user_id || new Date(row.expires_at).getTime() <= Date.now()) {
         return { rows: [] };
       }
-      row.consumed_at = new Date().toISOString();
-      return { rows: [{ bundle_json: row.bundle_json }] };
+      exchanges.delete(params[0]);
+      return { rows: [{ user_id: row.user_id }] };
+    }
+
+    if (sql.includes('oauth_exchanges')) {
+      throw new Error(`Unexpected oauth_exchanges SQL: ${sql}`);
     }
 
     if (sql.startsWith('INSERT INTO profiles')) {
@@ -217,7 +233,8 @@ function createMemoryPool() {
     }),
     _users: users,
     _sessions: sessions,
-    _exchanges: exchanges
+    _exchanges: exchanges,
+    _statements: statements
   };
 }
 
@@ -429,10 +446,10 @@ test('exchange code replay is rejected after first consume', async () => {
   });
   const exchange = parseFragmentParams(completed.redirectTo).get('google_exchange');
   assert.ok(exchange);
-  const first = await consumeExchangeCode(pool, exchange);
+  const first = await consumeExchangeCode(pool, config, exchange);
   assert.ok(first.accessToken);
   await assert.rejects(
-    () => consumeExchangeCode(pool, exchange),
+    () => consumeExchangeCode(pool, config, exchange),
     (error) => error.code === 'invalid_exchange_code'
   );
 });
@@ -752,13 +769,29 @@ test('complete Google OAuth issues exchange code and session tokens', async () =
   assert.ok(exchange);
   assert.equal(fragment.get('google_error'), null);
 
-  const bundle = await consumeExchangeCode(pool, exchange);
+  // GP-01: the callback mints no session and stores no token material.
+  assert.equal(pool._sessions.size, 0);
+  assert.equal(pool._exchanges.size, 1);
+  const stored = [...pool._exchanges.values()][0];
+  assert.deepEqual(Object.keys(stored).sort(), ['code_hash', 'created_at', 'expires_at', 'user_id']);
+  assert.notEqual(stored.code_hash, exchange);
+  for (const { sql, params } of pool._statements.filter((st) => st.sql.includes('oauth_exchanges'))) {
+    assert.doesNotMatch(sql, /bundle_json/);
+    assert.ok(params.every((value) => typeof value !== 'string' || !value.includes('eyJ')), 'no JWT in exchange params');
+  }
+
+  const bundle = await consumeExchangeCode(pool, config, exchange);
   assert.ok(bundle.accessToken);
   assert.ok(bundle.refreshToken);
+  assert.equal(bundle.tokenType, 'Bearer');
+  assert.ok(bundle.session.id);
   assert.equal(bundle.user.email, 'flow@example.com');
   assert.equal(pool._sessions.size, 1);
+  // Redemption deletes the row: nothing is left behind.
+  assert.equal(pool._exchanges.size, 0);
 
-  await assert.rejects(() => consumeExchangeCode(pool, exchange), /expired|Invalid/);
+  await assert.rejects(() => consumeExchangeCode(pool, config, exchange), /expired|Invalid/);
+  assert.equal(pool._sessions.size, 1);
 });
 
 test('invalid OAuth state and Google cancel redirect cleanly to frontend', async () => {
@@ -818,23 +851,12 @@ test('GET /auth/google redirects to Google; exchange endpoint returns tokens', a
     assert.ok(googleUrl.searchParams.get('state'));
     assert.ok(googleUrl.searchParams.get('nonce'));
 
-    // Seed an exchange row directly
-    const code = crypto.randomBytes(16).toString('base64url');
-    await pool.query(
-      `INSERT INTO oauth_exchanges (code_hash, bundle_json, expires_at) VALUES ($1, $2, $3)`,
-      [
-        hashExchangeCode(code),
-        JSON.stringify({
-          accessToken: 'access',
-          refreshToken: 'refresh',
-          tokenType: 'Bearer',
-          expiresIn: 900,
-          session: { id: 's1', expiresAt: new Date().toISOString() },
-          user: { id: 'u1', email: 'x@example.com', emailVerified: true, createdAt: new Date().toISOString() }
-        }),
-        new Date(Date.now() + 60_000).toISOString()
-      ]
+    // Seed a user and a hand-off code the way the callback does.
+    const seeded = await pool.query(
+      `INSERT INTO users (email, password_hash, email_verified, google_sub) VALUES ($1, NULL, TRUE, $2) RETURNING id, email, email_verified, google_sub, created_at`,
+      ['x@example.com', 'sub-http']
     );
+    const code = await storeExchangeCode(pool, { userId: seeded.rows[0].id });
 
     const exchanged = await fetch(`http://127.0.0.1:${port}/auth/google/exchange`, {
       method: 'POST',
@@ -843,8 +865,10 @@ test('GET /auth/google redirects to Google; exchange endpoint returns tokens', a
     });
     assert.equal(exchanged.status, 200);
     const body = await exchanged.json();
-    assert.equal(body.accessToken, 'access');
-    assert.equal(body.refreshToken, 'refresh');
+    assert.ok(body.accessToken);
+    assert.ok(body.refreshToken);
+    assert.equal(body.user.email, 'x@example.com');
+    assert.equal(pool._exchanges.size, 0);
     assert.equal(exchanged.headers.get('access-control-allow-origin'), 'https://ghost-protocol-pi.vercel.app');
   } finally {
     await new Promise((resolve, reject) => {
@@ -902,4 +926,49 @@ test('GET /auth/google returns 503 google_not_configured when Google env is miss
       server.close((error) => (error ? reject(error) : resolve()));
     });
   }
+});
+
+test('GP-01: expired hand-off code is rejected and mints no session', async () => {
+  const config = googleConfig();
+  const pool = createMemoryPool();
+  const seeded = await pool.query(
+    `INSERT INTO users (email, password_hash, email_verified, google_sub) VALUES ($1, NULL, TRUE, $2) RETURNING id, email, email_verified, google_sub, created_at`,
+    ['expired@example.com', 'sub-expired']
+  );
+  const code = await storeExchangeCode(pool, { userId: seeded.rows[0].id });
+  pool._exchanges.get(hashExchangeCode(code)).expires_at = new Date(Date.now() - 1000).toISOString();
+  await assert.rejects(
+    () => consumeExchangeCode(pool, config, code),
+    (error) => error.code === 'invalid_exchange_code'
+  );
+  assert.equal(pool._sessions.size, 0);
+});
+
+test('GP-01: storing a new code removes rows expired for more than five minutes', async () => {
+  const pool = createMemoryPool();
+  const seeded = await pool.query(
+    `INSERT INTO users (email, password_hash, email_verified, google_sub) VALUES ($1, NULL, TRUE, $2) RETURNING id, email, email_verified, google_sub, created_at`,
+    ['cleanup@example.com', 'sub-cleanup']
+  );
+  const userId = seeded.rows[0].id;
+  const stale = await storeExchangeCode(pool, { userId });
+  const recent = await storeExchangeCode(pool, { userId });
+  pool._exchanges.get(hashExchangeCode(stale)).expires_at = new Date(Date.now() - 10 * 60_000).toISOString();
+  pool._exchanges.get(hashExchangeCode(recent)).expires_at = new Date(Date.now() - 60_000).toISOString();
+  await storeExchangeCode(pool, { userId });
+  assert.equal(pool._exchanges.has(hashExchangeCode(stale)), false);
+  assert.equal(pool._exchanges.has(hashExchangeCode(recent)), true);
+  assert.equal(pool._exchanges.size, 2);
+});
+
+test('GP-01: malformed or oversized codes are rejected before any database access', async () => {
+  const config = googleConfig();
+  const pool = createMemoryPool();
+  for (const bad of ['', null, 42, 'x'.repeat(513)]) {
+    await assert.rejects(
+      () => consumeExchangeCode(pool, config, bad),
+      (error) => error.code === 'invalid_exchange_code'
+    );
+  }
+  assert.equal(pool._statements.length, 0);
 });

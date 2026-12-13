@@ -12,7 +12,7 @@ const { AppError } = require('../errors');
 const { isGoogleOAuthConfigured } = require('../config');
 const { parseAllowedOrigins } = require('../middleware/cors');
 const { createSession } = require('./sessions');
-const { normalizeEmail, publicUser } = require('./users');
+const { normalizeEmail, publicUser, getUserById } = require('./users');
 
 /** Neutral conflict — do not reveal whether the existing account is password or Google-linked. */
 const ACCOUNT_CONFLICT_MESSAGE =
@@ -466,31 +466,46 @@ async function maybeSeedGoogleProfile(pool, userId, identity) {
   }
 }
 
-async function storeExchangeBundle(pool, bundle) {
+/**
+ * GP-01: a hand-off code is stored only as sha256(code) together with the user it
+ * was issued for. No token material is ever written to oauth_exchanges; the
+ * session is minted when the code is redeemed (consumeExchangeCode).
+ * Expired rows are removed opportunistically on every insert (no scheduler).
+ */
+const EXCHANGE_CLEANUP_GRACE_SECONDS = 300;
+
+async function storeExchangeCode(pool, { userId }) {
   const code = crypto.randomBytes(32).toString('base64url');
   const codeHash = hashExchangeCode(code);
   const expiresAt = new Date(Date.now() + EXCHANGE_TTL_SECONDS * 1000);
-  const payload = {
-    accessToken: bundle.accessToken,
-    refreshToken: bundle.refreshToken,
-    tokenType: 'Bearer',
-    expiresIn: bundle.accessTokenExpiresIn,
-    session: {
-      id: bundle.session.id,
-      expiresAt: bundle.session.expires_at
-    },
-    user: bundle.user
-  };
   await query(
     pool,
-    `INSERT INTO oauth_exchanges (code_hash, bundle_json, expires_at)
+    `DELETE FROM oauth_exchanges
+     WHERE expires_at < now() - make_interval(secs => $1)`,
+    [EXCHANGE_CLEANUP_GRACE_SECONDS]
+  );
+  await query(
+    pool,
+    `INSERT INTO oauth_exchanges (code_hash, user_id, expires_at)
      VALUES ($1, $2, $3)`,
-    [codeHash, JSON.stringify(payload), expiresAt.toISOString()]
+    [codeHash, userId, expiresAt.toISOString()]
   );
   return code;
 }
 
-async function consumeExchangeCode(pool, code) {
+function invalidExchangeCode() {
+  return new AppError('Invalid or expired Google exchange code', {
+    status: 400,
+    code: 'invalid_exchange_code'
+  });
+}
+
+/**
+ * Redeem a hand-off code. The row is deleted in the same statement that reads
+ * it, so a code can be redeemed at most once even under concurrent requests,
+ * and nothing is left behind. Only then is a session created.
+ */
+async function consumeExchangeCode(pool, config, code, { userAgent = null, ipAddress = null } = {}) {
   if (typeof code !== 'string' || !code || code.length > 512) {
     throw new AppError('Invalid Google exchange code', {
       status: 400,
@@ -500,29 +515,38 @@ async function consumeExchangeCode(pool, code) {
   const codeHash = hashExchangeCode(code);
   const result = await query(
     pool,
-    `UPDATE oauth_exchanges
-     SET consumed_at = now()
+    `DELETE FROM oauth_exchanges
      WHERE code_hash = $1
-       AND consumed_at IS NULL
        AND expires_at > now()
-     RETURNING bundle_json`,
+       AND user_id IS NOT NULL
+     RETURNING user_id`,
     [codeHash]
   );
   const row = result.rows[0];
-  if (!row) {
-    throw new AppError('Invalid or expired Google exchange code', {
-      status: 400,
-      code: 'invalid_exchange_code'
-    });
-  }
+  if (!row) throw invalidExchangeCode();
+
+  let user;
   try {
-    return JSON.parse(row.bundle_json);
+    user = await getUserById(pool, row.user_id);
   } catch {
-    throw new AppError('Invalid Google exchange payload', {
-      status: 500,
-      code: 'invalid_exchange_payload'
-    });
+    throw invalidExchangeCode();
   }
+  const bundle = await createSession(pool, config, {
+    userId: user.id,
+    userAgent,
+    ipAddress
+  });
+  return {
+    accessToken: bundle.accessToken,
+    refreshToken: bundle.refreshToken,
+    tokenType: 'Bearer',
+    expiresIn: bundle.accessTokenExpiresIn,
+    session: {
+      id: bundle.session.id,
+      expiresAt: bundle.session.expires_at
+    },
+    user
+  };
 }
 
 /**
@@ -546,7 +570,7 @@ function appendFragmentParams(returnTo, params) {
 async function completeGoogleOAuth(
   pool,
   config,
-  { code, state, error, errorDescription, fetchImpl = fetch, jwks, userAgent, ipAddress } = {}
+  { code, state, error, errorDescription, fetchImpl = fetch, jwks } = {}
 ) {
   requireGoogleConfig(config);
 
@@ -616,12 +640,8 @@ async function completeGoogleOAuth(
   try {
     const { user } = await findOrCreateGoogleUser(pool, identity);
     await maybeSeedGoogleProfile(pool, user.id, identity);
-    const sessionBundle = await createSession(pool, config, {
-      userId: user.id,
-      userAgent,
-      ipAddress
-    });
-    const exchangeCode = await storeExchangeBundle(pool, { ...sessionBundle, user });
+    // GP-01: no session yet. It is created when the client redeems the code.
+    const exchangeCode = await storeExchangeCode(pool, { userId: user.id });
     return {
       redirectTo: appendFragmentParams(returnTo, { google_exchange: exchangeCode })
     };
@@ -640,6 +660,8 @@ module.exports = {
   startGoogleOAuth,
   completeGoogleOAuth,
   consumeExchangeCode,
+  storeExchangeCode,
+  EXCHANGE_TTL_SECONDS,
   findOrCreateGoogleUser,
   exchangeCodeWithGoogle,
   verifyGoogleIdToken,
