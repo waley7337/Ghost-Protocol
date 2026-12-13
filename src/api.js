@@ -282,10 +282,13 @@ export function createApiClient(options = {}) {
    * Complete Google OAuth after backend redirects back with a one-time exchange code.
    * Same session model as email/password login.
    */
-  async function exchangeGoogle(exchangeCode) {
+  async function exchangeGoogle(exchangeCode, codeVerifier) {
+    const body = { exchangeCode };
+    // GP-02: the PKCE verifier proves this client started the flow.
+    if (typeof codeVerifier === 'string' && codeVerifier) body.codeVerifier = codeVerifier;
     const json = await request('/auth/google/exchange', {
       method: 'POST',
-      body: { exchangeCode },
+      body,
       auth: false,
       retryOnUnauthorized: false
     });
@@ -297,11 +300,32 @@ export function createApiClient(options = {}) {
     return json;
   }
 
-  function buildGoogleStartUrl({ platform, returnTo } = {}) {
+  /**
+   * Desktop: the main process already redeemed the hand-off code with its PKCE
+   * verifier (GP-02); adopt the resulting session like any other sign-in.
+   */
+  async function adoptSessionBundle(bundle) {
+    if (!bundle || typeof bundle.accessToken !== 'string' || typeof bundle.refreshToken !== 'string') {
+      throw new ApiError('Google sign-in failed', { status: 0, code: 'invalid_exchange_payload' });
+    }
+    await setSession({
+      accessToken: bundle.accessToken,
+      refreshToken: bundle.refreshToken,
+      user: bundle.user
+    });
+    return bundle;
+  }
+
+  function buildGoogleStartUrl({ platform, returnTo, codeChallenge, clientState } = {}) {
     const base = getBaseUrl();
     const url = new URL(`${base}/auth/google`);
     if (platform) url.searchParams.set('platform', platform);
     if (returnTo) url.searchParams.set('return_to', returnTo);
+    if (codeChallenge) {
+      url.searchParams.set('code_challenge', codeChallenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+    }
+    if (clientState) url.searchParams.set('client_state', clientState);
     return url.toString();
   }
 
@@ -400,6 +424,7 @@ export function createApiClient(options = {}) {
     register,
     login,
     exchangeGoogle,
+    adoptSessionBundle,
     buildGoogleStartUrl,
     logout,
     me,
