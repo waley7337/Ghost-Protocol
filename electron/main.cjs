@@ -158,19 +158,19 @@ app.whenReady().then(() => {
     event.returnValue = apiBaseUrl;
   });
 
-  ipcMain.handle('auth-session:store', (event, token) => {
+  ipcMain.handle('auth-session:store', async (event, token) => {
     if (!isTrustedSender(event)) throw security.createSessionError(security.SESSION_STORAGE_FAILED);
     try {
-      return credentialStore.store(token);
+      return await credentialStore.store(token);
     } catch (error) {
       throw toIpcError(error);
     }
   });
 
-  ipcMain.handle('auth-session:load', (event) => {
+  ipcMain.handle('auth-session:load', async (event) => {
     if (!isTrustedSender(event)) throw security.createSessionError(security.SESSION_UNAVAILABLE);
     try {
-      return credentialStore.load();
+      return await credentialStore.load();
     } catch (error) {
       throw toIpcError(error);
     }

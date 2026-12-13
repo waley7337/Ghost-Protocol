@@ -154,7 +154,7 @@ test('preload fails closed on sync API base IPC failure (no localhost invent)', 
   );
 });
 
-test('credential store encrypts at rest and never writes plaintext refreshToken field', () => {
+test('credential store encrypts at rest and never writes plaintext refreshToken field', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
   const safeStorage = makeMockSafeStorage();
   const store = security.createCredentialStore({
@@ -163,18 +163,18 @@ test('credential store encrypts at rest and never writes plaintext refreshToken 
     safeStorage
   });
 
-  store.store('refresh-secret-value');
+  await store.store('refresh-secret-value');
   const raw = fs.readFileSync(store.filePath, 'utf8');
   assert.doesNotMatch(raw, /refresh-secret-value/);
   assert.doesNotMatch(raw, /"refreshToken"/);
   assert.match(raw, /electron-safeStorage/);
-  assert.equal(store.load(), 'refresh-secret-value');
+  assert.equal(await store.load(), 'refresh-secret-value');
   store.clear();
-  assert.equal(store.load(), null);
+  assert.equal(await store.load(), null);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('secure-storage unavailable → NO plaintext persistence', () => {
+test('secure-storage unavailable → NO plaintext persistence', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
   const store = security.createCredentialStore({
     userDataPath: dir,
@@ -182,7 +182,7 @@ test('secure-storage unavailable → NO plaintext persistence', () => {
     safeStorage: makeMockSafeStorage({ available: false })
   });
 
-  assert.throws(() => store.store('token-should-not-persist'), (err) => {
+  await assert.rejects(() => store.store('token-should-not-persist'), (err) => {
     assert.equal(err.code, security.SESSION_STORAGE_FAILED);
     return true;
   });
@@ -199,7 +199,7 @@ test('Linux basic_text backend is treated as unavailable for persistence', () =>
   );
 });
 
-test('legacy plaintext session file is removed and not kept as plaintext', () => {
+test('legacy plaintext session file is removed and not kept as plaintext', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
   const filePath = path.join(dir, security.SESSION_FILE_NAME);
   fs.writeFileSync(filePath, JSON.stringify({ refreshToken: 'legacy-plain' }), 'utf8');
@@ -209,7 +209,7 @@ test('legacy plaintext session file is removed and not kept as plaintext', () =>
     fs,
     safeStorage: makeMockSafeStorage({ available: false })
   });
-  assert.equal(unavailable.load(), null);
+  assert.equal(await unavailable.load(), null);
   assert.equal(fs.existsSync(filePath), false);
 
   fs.writeFileSync(filePath, JSON.stringify({ refreshToken: 'legacy-plain-2' }), 'utf8');
@@ -218,22 +218,22 @@ test('legacy plaintext session file is removed and not kept as plaintext', () =>
     fs,
     safeStorage: makeMockSafeStorage({ available: true })
   });
-  assert.equal(available.load(), 'legacy-plain-2');
+  assert.equal(await available.load(), 'legacy-plain-2');
   const migrated = fs.readFileSync(filePath, 'utf8');
   assert.doesNotMatch(migrated, /legacy-plain-2/);
   assert.match(migrated, /ciphertext/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('malformed credential inputs are rejected', () => {
+test('malformed credential inputs are rejected', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
   const store = security.createCredentialStore({
     userDataPath: dir,
     fs,
     safeStorage: makeMockSafeStorage()
   });
-  assert.throws(() => store.store({ evil: true }), (err) => err.code === security.SESSION_STORAGE_FAILED);
-  assert.throws(
+  await assert.rejects(() => store.store({ evil: true }), (err) => err.code === security.SESSION_STORAGE_FAILED);
+  await assert.rejects(
     () => store.store('x'.repeat(security.MAX_REFRESH_TOKEN_LENGTH + 1)),
     (err) => err.code === security.SESSION_STORAGE_FAILED
   );
@@ -312,4 +312,115 @@ test('session errors do not embed tokens or paths', () => {
   assert.equal(err.message, security.SESSION_STORAGE_FAILED);
   assert.doesNotMatch(err.message, /token/i);
   assert.doesNotMatch(err.message, /\//);
+});
+
+/**
+ * Electron 45 deprecates the synchronous safeStorage methods (removed in 46).
+ * This mock exposes the asynchronous API and makes every synchronous
+ * encrypt/decrypt call fail, so a test passes only if the store uses the
+ * asynchronous methods.
+ */
+function makeAsyncOnlySafeStorage({ available = true, backend = 'keychain', reEncrypt = false } = {}) {
+  const calls = { encryptAsync: 0, decryptAsync: 0 };
+  return {
+    calls,
+    isEncryptionAvailable: () => {
+      throw new Error('sync isEncryptionAvailable must not be used');
+    },
+    encryptString: () => {
+      throw new Error('sync encryptString must not be used');
+    },
+    decryptString: () => {
+      throw new Error('sync decryptString must not be used');
+    },
+    getSelectedStorageBackend: () => backend,
+    isAsyncEncryptionAvailable: async () => available,
+    async encryptStringAsync(plain) {
+      calls.encryptAsync += 1;
+      if (!available) throw new Error('encrypt failed');
+      return Buffer.from(`aenc:${plain}`, 'utf8');
+    },
+    async decryptStringAsync(buf) {
+      calls.decryptAsync += 1;
+      if (!available) throw new Error('decrypt failed');
+      const plain = Buffer.from(buf).toString('utf8').replace(/^aenc:/, '');
+      return { result: plain, shouldReEncrypt: reEncrypt };
+    }
+  };
+}
+
+test('credential store uses the asynchronous safeStorage API when present (Electron 45+)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
+  const safeStorage = makeAsyncOnlySafeStorage();
+  const store = security.createCredentialStore({ userDataPath: dir, fs, safeStorage });
+
+  await store.store('async-refresh-value');
+  const raw = fs.readFileSync(store.filePath, 'utf8');
+  assert.doesNotMatch(raw, /async-refresh-value/);
+  assert.equal(await store.load(), 'async-refresh-value');
+  assert.equal(safeStorage.calls.encryptAsync, 1);
+  assert.equal(safeStorage.calls.decryptAsync, 1);
+  assert.equal(await store.isSecurePersistenceAvailable(), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('asynchronous safeStorage unavailable → no persistence and load forces re-login', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
+  const store = security.createCredentialStore({
+    userDataPath: dir,
+    fs,
+    safeStorage: makeAsyncOnlySafeStorage({ available: false })
+  });
+  await assert.rejects(() => store.store('nope'), (err) => err.code === security.SESSION_STORAGE_FAILED);
+  assert.equal(fs.existsSync(store.filePath), false);
+
+  fs.writeFileSync(
+    store.filePath,
+    JSON.stringify({ v: security.SESSION_FORMAT_VERSION, algo: 'electron-safeStorage', ciphertext: 'YWVuYzp4' })
+  );
+  await assert.rejects(() => store.load(), (err) => err.code === security.SESSION_UNAVAILABLE);
+  assert.equal(fs.existsSync(store.filePath), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('asynchronous API with Linux basic_text backend is still refused', async () => {
+  assert.equal(
+    await security.isSecurePersistenceAvailableAsync(makeAsyncOnlySafeStorage({ backend: 'basic_text' })),
+    false
+  );
+});
+
+test('data written by the synchronous API is readable through the asynchronous API', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
+  // Written by an Electron 37 build: synchronous mock produces "enc:<plain>".
+  const legacy = security.createCredentialStore({ userDataPath: dir, fs, safeStorage: makeMockSafeStorage() });
+  await legacy.store('carried-over-session');
+
+  const asyncStorage = makeAsyncOnlySafeStorage();
+  asyncStorage.decryptStringAsync = async (buf) => ({
+    result: Buffer.from(buf).toString('utf8').replace(/^enc:/, ''),
+    shouldReEncrypt: false
+  });
+  const upgraded = security.createCredentialStore({ userDataPath: dir, fs, safeStorage: asyncStorage });
+  assert.equal(await upgraded.load(), 'carried-over-session');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('shouldReEncrypt from decryptStringAsync re-encrypts with the current key', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghost-cred-'));
+  const safeStorage = makeAsyncOnlySafeStorage({ reEncrypt: true });
+  const store = security.createCredentialStore({ userDataPath: dir, fs, safeStorage });
+  await store.store('rotating-key-session');
+  assert.equal(safeStorage.calls.encryptAsync, 1);
+  assert.equal(await store.load(), 'rotating-key-session');
+  assert.equal(safeStorage.calls.encryptAsync, 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('main process awaits the credential store so storage errors map to IPC session errors', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, '../../electron/main.cjs'), 'utf8');
+  assert.match(mainSource, /'auth-session:store', async \(event/);
+  assert.match(mainSource, /return await credentialStore\.store\(token\)/);
+  assert.match(mainSource, /'auth-session:load', async \(event/);
+  assert.match(mainSource, /return await credentialStore\.load\(\)/);
 });
