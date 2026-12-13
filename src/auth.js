@@ -1,4 +1,5 @@
 import { api, ApiError } from './api.js';
+import { createGoogleFlow, saveGoogleFlow, resolveGoogleReturn } from './oauth-flow.js';
 import {
   AUTH_READY_TIMEOUT_MS,
   BOOT_AUTH_TIMEOUT_MS,
@@ -59,6 +60,10 @@ function friendly(error) {
     google_token_exchange_failed: 'Google authorization failed. Please try again.',
     google_identity_invalid: 'Google identity could not be verified.',
     invalid_return_to: 'Google sign-in return URL is not allowed.',
+    invalid_pkce_request: 'Google sign-in could not start. Please update the app and try again.',
+    invalid_exchange_payload: 'Google sign-in failed. Please try again.',
+    google_unavailable: 'Google sign-in is unavailable right now. Please try again.',
+    network_error: 'Unable to reach the server. Check your connection and try again.',
     api_base_unconfigured: 'API is not configured. Please reload or contact support.',
     SESSION_UNAVAILABLE: 'Secure session storage is unavailable. Please sign in again.',
     SESSION_STORAGE_FAILED: 'Unable to store your session securely. Please try again.'
@@ -344,12 +349,17 @@ async function unlockAuthenticatedSession({ startApp = false } = {}) {
   }
 }
 
-async function completeGoogleExchange(exchangeCode, { startApp = true } = {}) {
+/**
+ * Establish a session from Google sign-in. `obtainSession` is either the web
+ * exchange (code + PKCE verifier) or, on desktop, adopting the bundle the main
+ * process already redeemed (GP-02).
+ */
+async function completeGoogleSignIn(obtainSession, { startApp = true } = {}) {
   setBusy(true);
   message();
   disableSync();
   try {
-    await api.exchangeGoogle(exchangeCode);
+    await obtainSession();
     clearGoogleQueryParams();
     await unlockAuthenticatedSession({ startApp });
   } catch (error) {
@@ -362,6 +372,14 @@ async function completeGoogleExchange(exchangeCode, { startApp = true } = {}) {
   }
 }
 
+function sessionStorageOrNull() {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read Google callback params from fragment (preferred, M5) or query (legacy).
  */
@@ -370,7 +388,7 @@ function readGoogleCallbackParams(urlLike = window.location.href) {
   try {
     parsed = new URL(urlLike, window.location.origin);
   } catch {
-    return { exchangeCode: null, errorCode: null, errorMessage: null };
+    return { exchangeCode: null, errorCode: null, errorMessage: null, state: null };
   }
   const fromHash = new URLSearchParams(
     parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash || ''
@@ -379,6 +397,7 @@ function readGoogleCallbackParams(urlLike = window.location.href) {
   return {
     exchangeCode: fromHash.get('google_exchange') || fromQuery.get('google_exchange'),
     errorCode: fromHash.get('google_error') || fromQuery.get('google_error'),
+    state: fromHash.get('state') || null,
     // Message is no longer placed in redirects; keep reading for backward compatibility.
     errorMessage:
       fromHash.get('google_error_message') || fromQuery.get('google_error_message') || null
@@ -392,37 +411,49 @@ function readGoogleCallbackFromLocation(search = window.location.search) {
     return {
       exchangeCode: fromQuery.get('google_exchange'),
       errorCode: fromQuery.get('google_error'),
-      errorMessage: fromQuery.get('google_error_message')
+      errorMessage: fromQuery.get('google_error_message'),
+      state: fromQuery.get('state')
     };
   }
   return readGoogleCallbackParams(window.location.href);
 }
 
-async function handleGoogleCallbackPayload({ exchangeCode, errorCode, errorMessage, startApp = true }) {
-  if (errorCode) {
+/**
+ * Web return from Google (GP-02): act only on a callback for the flow this tab
+ * started. Unsolicited or mismatched callbacks never reach the API.
+ */
+async function handleGoogleCallbackPayload({ exchangeCode, errorCode, errorMessage, state, startApp = true }) {
+  const decision = resolveGoogleReturn(sessionStorageOrNull(), { exchangeCode, errorCode, state });
+  if (decision.action === 'none') return false;
+  if (decision.action === 'reject') {
     clearGoogleQueryParams();
     showGate(true);
-    message(friendly({ code: errorCode, message: errorMessage }), true);
+    message(friendly({ code: 'invalid_oauth_state' }), true);
     return true;
   }
-  if (exchangeCode) {
-    await completeGoogleExchange(exchangeCode, { startApp });
+  if (decision.action === 'error') {
+    clearGoogleQueryParams();
+    showGate(true);
+    message(friendly({ code: decision.errorCode, message: errorMessage }), true);
     return true;
   }
-  return false;
+  await completeGoogleSignIn(
+    () => api.exchangeGoogle(decision.exchangeCode, decision.codeVerifier),
+    { startApp }
+  );
+  return true;
 }
 
-if (isElectron && window.ghostDesktop?.onAuthCallback) {
-  window.ghostDesktop.onAuthCallback(async (callbackUrl) => {
-    try {
-      const payload = readGoogleCallbackParams(callbackUrl);
-      await handleGoogleCallbackPayload({
-        ...payload,
-        startApp: true
-      });
-    } catch {
-      message('Google sign-in callback was invalid.', true);
+if (isElectron && window.ghostDesktop?.onGoogleSignInResult) {
+  // Desktop (GP-02): main validated the callback against its pending flow and
+  // redeemed the code with the PKCE verifier; we only receive the outcome.
+  window.ghostDesktop.onGoogleSignInResult(async (result) => {
+    if (!result || result.ok !== true) {
+      showGate(true);
+      message(friendly({ code: result?.code || 'google_rejected' }), true);
+      return;
     }
+    await completeGoogleSignIn(() => api.adoptSessionBundle(result.bundle), { startApp: true });
   });
 }
 
@@ -430,14 +461,19 @@ $('auth-google').onclick = async () => {
   try {
     setBusy(true);
     message();
-    if (isElectron && window.ghostDesktop?.beginOAuth) {
-      const url = api.buildGoogleStartUrl({ platform: 'electron' });
-      await window.ghostDesktop.beginOAuth(url);
+    if (isElectron && window.ghostDesktop?.startGoogleSignIn) {
+      await window.ghostDesktop.startGoogleSignIn();
       message('Complete Google sign-in in your browser…');
       return;
     }
+    const storage = sessionStorageOrNull();
+    if (!storage) throw new ApiError('Google sign-in needs session storage in this browser', { code: 'google_unavailable' });
+    const flow = await createGoogleFlow();
+    saveGoogleFlow(storage, flow);
     const url = api.buildGoogleStartUrl({
-      returnTo: REDIRECT_URL
+      returnTo: REDIRECT_URL,
+      codeChallenge: flow.codeChallenge,
+      clientState: flow.clientState
     });
     window.location.assign(url);
   } catch (error) {

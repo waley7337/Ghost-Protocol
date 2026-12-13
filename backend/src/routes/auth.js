@@ -53,7 +53,7 @@ function parseQuery(req) {
   }
 }
 
-function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetchImpl }) {
+function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetchImpl, googleJwks }) {
   return {
     async register(req, res) {
       if (rateLimitAuth && !rateLimitAuth(req, res, clientIp)) return;
@@ -165,7 +165,10 @@ function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetch
         const params = parseQuery(req);
         const started = await startGoogleOAuth(config, {
           returnTo: params.get('return_to') || undefined,
-          platform: params.get('platform') || undefined
+          platform: params.get('platform') || undefined,
+          codeChallenge: params.get('code_challenge') || undefined,
+          codeChallengeMethod: params.get('code_challenge_method') || undefined,
+          clientState: params.get('client_state') || undefined
         });
         sendRedirect(res, started.url);
       } catch (error) {
@@ -184,8 +187,7 @@ function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetch
           error: params.get('error') || undefined,
           errorDescription: params.get('error_description') || undefined,
           fetchImpl,
-          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
-          ipAddress: clientIp(req, { trustProxy: config.trustProxy })
+          jwks: googleJwks
         });
         sendRedirect(res, result.redirectTo);
       } catch (error) {
@@ -198,7 +200,11 @@ function createAuthHandlers({ config, getPool, requireAuth, rateLimitAuth, fetch
       try {
         const body = await readJsonBody(req, { limitBytes: config.jsonBodyLimitBytes });
         const pool = getPool();
-        const bundle = await consumeExchangeCode(pool, body.exchangeCode || body.code);
+        const bundle = await consumeExchangeCode(pool, config, body.exchangeCode || body.code, {
+          codeVerifier: typeof body.codeVerifier === 'string' ? body.codeVerifier : null,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+          ipAddress: clientIp(req, { trustProxy: config.trustProxy })
+        });
         sendJson(res, 200, bundle);
       } catch (error) {
         if (error.code === 'payload_too_large') {

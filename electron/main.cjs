@@ -9,7 +9,8 @@ const isMac = process.platform === 'darwin';
 const isSmokeTest = process.env.GHOST_SMOKE_TEST === '1';
 
 let mainWindow;
-let pendingAuthCallback;
+let pendingGoogleResult;
+const googleFlows = security.createGoogleSignInFlows();
 let credentialStore;
 let apiBaseUrl;
 
@@ -43,28 +44,45 @@ try {
 
 app.setAsDefaultProtocolClient(security.AUTH_SCHEME);
 
-function forwardAuthCallback(url) {
-  const parsed = security.parseAuthCallbackUrl(url);
-  if (!parsed.ok) return;
-  // Forward only the validated callback URL string — never treat as authenticated.
-  const safeUrl = parsed.url;
+function deliverGoogleResult(result) {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('auth:callback', safeUrl);
+    mainWindow.webContents.send('auth:google-result', result);
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   } else {
-    pendingAuthCallback = safeUrl;
+    pendingGoogleResult = result;
   }
+}
+
+/**
+ * GP-02: accept a ghost-protocol://auth/callback only for the flow this app
+ * started (matching state, not expired, single use). Anything else is dropped
+ * without contacting the API. The main process redeems the code with the
+ * verifier it holds and gives the renderer only the resulting session.
+ */
+async function forwardAuthCallback(url) {
+  const accepted = googleFlows.accept(url);
+  if (!accepted) return;
+  if (accepted.kind === 'error') {
+    deliverGoogleResult({ ok: false, code: accepted.errorCode });
+    return;
+  }
+  const result = await security.redeemGoogleExchange({
+    apiBaseUrl,
+    exchangeCode: accepted.exchangeCode,
+    codeVerifier: accepted.codeVerifier
+  });
+  deliverGoogleResult(result);
 }
 
 app.on('second-instance', (_event, argv) => {
   const callback = argv.find((entry) => security.isAuthCallback(entry));
-  if (callback) forwardAuthCallback(callback);
+  if (callback) void forwardAuthCallback(callback);
 });
 
 app.on('open-url', (event, url) => {
   event.preventDefault();
-  forwardAuthCallback(url);
+  void forwardAuthCallback(url);
 });
 
 function installContentSecurityPolicy() {
@@ -99,9 +117,9 @@ function createWindow() {
 
   window.once('ready-to-show', () => {
     if (!isSmokeTest) window.show();
-    if (pendingAuthCallback) {
-      forwardAuthCallback(pendingAuthCallback);
-      pendingAuthCallback = undefined;
+    if (pendingGoogleResult) {
+      deliverGoogleResult(pendingGoogleResult);
+      pendingGoogleResult = undefined;
     }
   });
 
@@ -185,10 +203,14 @@ app.whenReady().then(() => {
     }
   });
 
-  // Google OAuth: open only the API /auth/google start URL in the system browser.
-  ipcMain.handle('auth:open-oauth', async (event, url) => {
+  // Google OAuth (GP-02): main creates the PKCE verifier and state, builds the
+  // API start URL itself and opens it in the system browser.
+  ipcMain.handle('auth:start-google', async (event) => {
     if (!isTrustedSender(event)) throw new Error('Unauthorized');
+    const { codeChallenge, clientState } = googleFlows.begin();
+    const url = security.buildGoogleStartUrl(apiBaseUrl, { codeChallenge, clientState });
     if (!security.isAllowedOAuthStartUrl(url, apiBaseUrl)) {
+      googleFlows.cancel();
       throw new Error('Blocked untrusted authentication URL');
     }
     await shell.openExternal(url);

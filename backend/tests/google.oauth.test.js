@@ -13,6 +13,7 @@ const {
   signOAuthState,
   completeGoogleOAuth,
   consumeExchangeCode,
+  storeExchangeCode,
   hashExchangeCode,
   verifyGoogleIdToken,
   buildGoogleAuthorizeUrl,
@@ -61,8 +62,11 @@ function createMemoryPool() {
   let userSeq = 0;
   let sessionSeq = 0;
 
+  const statements = [];
+
   async function exec(text, params = []) {
     const sql = text.replace(/\s+/g, ' ').trim();
+    statements.push({ sql, params });
     if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
 
     if (sql.startsWith('INSERT INTO users (email, password_hash, email_verified, google_sub)')) {
@@ -181,24 +185,37 @@ function createMemoryPool() {
       return { rows: [row] };
     }
 
-    if (sql.startsWith('INSERT INTO oauth_exchanges')) {
-      const [codeHash, bundleJson, expiresAt] = params;
+    if (sql.startsWith('DELETE FROM oauth_exchanges WHERE expires_at < now()')) {
+      const graceMs = Number(params[0]) * 1000;
+      for (const [hash, row] of exchanges) {
+        if (new Date(row.expires_at).getTime() < Date.now() - graceMs) exchanges.delete(hash);
+      }
+      return { rows: [] };
+    }
+
+    if (sql.startsWith('INSERT INTO oauth_exchanges (code_hash, user_id, code_challenge, expires_at)')) {
+      const [codeHash, userId, codeChallenge, expiresAt] = params;
       exchanges.set(codeHash, {
         code_hash: codeHash,
-        bundle_json: bundleJson,
+        user_id: userId,
+        code_challenge: codeChallenge,
         expires_at: expiresAt,
-        consumed_at: null
+        created_at: new Date().toISOString()
       });
       return { rows: [] };
     }
 
-    if (sql.startsWith('UPDATE oauth_exchanges')) {
+    if (sql.startsWith('DELETE FROM oauth_exchanges WHERE code_hash = $1')) {
       const row = exchanges.get(params[0]);
-      if (!row || row.consumed_at || new Date(row.expires_at).getTime() <= Date.now()) {
+      if (!row || !row.user_id || new Date(row.expires_at).getTime() <= Date.now()) {
         return { rows: [] };
       }
-      row.consumed_at = new Date().toISOString();
-      return { rows: [{ bundle_json: row.bundle_json }] };
+      exchanges.delete(params[0]);
+      return { rows: [{ user_id: row.user_id, code_challenge: row.code_challenge }] };
+    }
+
+    if (sql.includes('oauth_exchanges')) {
+      throw new Error(`Unexpected oauth_exchanges SQL: ${sql}`);
     }
 
     if (sql.startsWith('INSERT INTO profiles')) {
@@ -217,7 +234,8 @@ function createMemoryPool() {
     }),
     _users: users,
     _sessions: sessions,
-    _exchanges: exchanges
+    _exchanges: exchanges,
+    _statements: statements
   };
 }
 
@@ -240,6 +258,13 @@ async function signedGoogleIdToken(config, claims) {
     .setExpirationTime('1h')
     .setSubject(claims.sub)
     .sign(testPrivateKey);
+}
+
+/** RFC 7636 test pair: a fresh verifier and its S256 challenge. */
+function pkcePair() {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge, clientState: crypto.randomBytes(16).toString('base64url') };
 }
 
 function parseFragmentParams(redirectTo) {
@@ -405,11 +430,14 @@ test('verifyGoogleIdToken: wrong nonce rejected', async () => {
 test('exchange code replay is rejected after first consume', async () => {
   const config = googleConfig();
   const pool = createMemoryPool();
+  const pkce = pkcePair();
   const state = await signOAuthState(config, {
     typ: 'google_oauth_state',
     nonce: 'n-replay',
     returnTo: 'https://ghost-protocol-pi.vercel.app/',
-    platform: 'web'
+    platform: 'web',
+    cc: pkce.challenge,
+    cs: pkce.clientState
   });
   const idToken = await signedGoogleIdToken(config, {
     sub: 'sub-replay',
@@ -429,18 +457,22 @@ test('exchange code replay is rejected after first consume', async () => {
   });
   const exchange = parseFragmentParams(completed.redirectTo).get('google_exchange');
   assert.ok(exchange);
-  const first = await consumeExchangeCode(pool, exchange);
+  const first = await consumeExchangeCode(pool, config, exchange, { codeVerifier: pkce.verifier });
   assert.ok(first.accessToken);
   await assert.rejects(
-    () => consumeExchangeCode(pool, exchange),
+    () => consumeExchangeCode(pool, config, exchange, { codeVerifier: pkce.verifier }),
     (error) => error.code === 'invalid_exchange_code'
   );
 });
 
 test('startGoogleOAuth includes OpenID nonce in authorize URL', async () => {
   const config = googleConfig();
+  const pkce = pkcePair();
   const started = await startGoogleOAuth(config, {
-    returnTo: 'https://ghost-protocol-pi.vercel.app/'
+    returnTo: 'https://ghost-protocol-pi.vercel.app/',
+    codeChallenge: pkce.challenge,
+    codeChallengeMethod: 'S256',
+    clientState: pkce.clientState
   });
   const url = new URL(started.url);
   assert.ok(url.searchParams.get('nonce'));
@@ -718,11 +750,14 @@ test('complete Google OAuth issues no session on account conflict', async () => 
 test('complete Google OAuth issues exchange code and session tokens', async () => {
   const config = googleConfig();
   const pool = createMemoryPool();
+  const pkce = pkcePair();
   const state = await signOAuthState(config, {
     typ: 'google_oauth_state',
     nonce: 'n1',
     returnTo: 'https://ghost-protocol-pi.vercel.app/',
-    platform: 'web'
+    platform: 'web',
+    cc: pkce.challenge,
+    cs: pkce.clientState
   });
 
   const idToken = await signedGoogleIdToken(config, {
@@ -752,13 +787,35 @@ test('complete Google OAuth issues exchange code and session tokens', async () =
   assert.ok(exchange);
   assert.equal(fragment.get('google_error'), null);
 
-  const bundle = await consumeExchangeCode(pool, exchange);
+  // GP-01: the callback mints no session and stores no token material.
+  assert.equal(pool._sessions.size, 0);
+  assert.equal(pool._exchanges.size, 1);
+  const stored = [...pool._exchanges.values()][0];
+  assert.deepEqual(Object.keys(stored).sort(), ['code_challenge', 'code_hash', 'created_at', 'expires_at', 'user_id']);
+  assert.notEqual(stored.code_hash, exchange);
+  for (const { sql, params } of pool._statements.filter((st) => st.sql.includes('oauth_exchanges'))) {
+    assert.doesNotMatch(sql, /bundle_json/);
+    assert.ok(params.every((value) => typeof value !== 'string' || !value.includes('eyJ')), 'no JWT in exchange params');
+  }
+
+  assert.equal(fragment.get('state'), pkce.clientState);
+  assert.doesNotMatch(completed.redirectTo, new RegExp(pkce.verifier));
+  assert.doesNotMatch(completed.redirectTo, new RegExp(pkce.challenge));
+  const bundle = await consumeExchangeCode(pool, config, exchange, { codeVerifier: pkce.verifier });
   assert.ok(bundle.accessToken);
   assert.ok(bundle.refreshToken);
+  assert.equal(bundle.tokenType, 'Bearer');
+  assert.ok(bundle.session.id);
   assert.equal(bundle.user.email, 'flow@example.com');
   assert.equal(pool._sessions.size, 1);
+  // Redemption deletes the row: nothing is left behind.
+  assert.equal(pool._exchanges.size, 0);
 
-  await assert.rejects(() => consumeExchangeCode(pool, exchange), /expired|Invalid/);
+  await assert.rejects(
+    () => consumeExchangeCode(pool, config, exchange, { codeVerifier: pkce.verifier }),
+    /expired|Invalid/
+  );
+  assert.equal(pool._sessions.size, 1);
 });
 
 test('invalid OAuth state and Google cancel redirect cleanly to frontend', async () => {
@@ -801,9 +858,10 @@ test('GET /auth/google redirects to Google; exchange endpoint returns tokens', a
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
 
+  const pkce = pkcePair();
   try {
     const start = await fetch(
-      `http://127.0.0.1:${port}/auth/google?return_to=${encodeURIComponent('https://ghost-protocol-pi.vercel.app/')}`,
+      `http://127.0.0.1:${port}/auth/google?return_to=${encodeURIComponent('https://ghost-protocol-pi.vercel.app/')}&code_challenge=${pkce.challenge}&code_challenge_method=S256&client_state=${pkce.clientState}`,
       { redirect: 'manual' }
     );
     assert.equal(start.status, 302);
@@ -818,33 +876,27 @@ test('GET /auth/google redirects to Google; exchange endpoint returns tokens', a
     assert.ok(googleUrl.searchParams.get('state'));
     assert.ok(googleUrl.searchParams.get('nonce'));
 
-    // Seed an exchange row directly
-    const code = crypto.randomBytes(16).toString('base64url');
-    await pool.query(
-      `INSERT INTO oauth_exchanges (code_hash, bundle_json, expires_at) VALUES ($1, $2, $3)`,
-      [
-        hashExchangeCode(code),
-        JSON.stringify({
-          accessToken: 'access',
-          refreshToken: 'refresh',
-          tokenType: 'Bearer',
-          expiresIn: 900,
-          session: { id: 's1', expiresAt: new Date().toISOString() },
-          user: { id: 'u1', email: 'x@example.com', emailVerified: true, createdAt: new Date().toISOString() }
-        }),
-        new Date(Date.now() + 60_000).toISOString()
-      ]
+    // Seed a user and a hand-off code the way the callback does.
+    const seeded = await pool.query(
+      `INSERT INTO users (email, password_hash, email_verified, google_sub) VALUES ($1, NULL, TRUE, $2) RETURNING id, email, email_verified, google_sub, created_at`,
+      ['x@example.com', 'sub-http']
     );
+    const code = await storeExchangeCode(pool, {
+      userId: seeded.rows[0].id,
+      codeChallenge: pkce.challenge
+    });
 
     const exchanged = await fetch(`http://127.0.0.1:${port}/auth/google/exchange`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', Origin: 'https://ghost-protocol-pi.vercel.app' },
-      body: JSON.stringify({ exchangeCode: code })
+      body: JSON.stringify({ exchangeCode: code, codeVerifier: pkce.verifier })
     });
     assert.equal(exchanged.status, 200);
     const body = await exchanged.json();
-    assert.equal(body.accessToken, 'access');
-    assert.equal(body.refreshToken, 'refresh');
+    assert.ok(body.accessToken);
+    assert.ok(body.refreshToken);
+    assert.equal(body.user.email, 'x@example.com');
+    assert.equal(pool._exchanges.size, 0);
     assert.equal(exchanged.headers.get('access-control-allow-origin'), 'https://ghost-protocol-pi.vercel.app');
   } finally {
     await new Promise((resolve, reject) => {
@@ -901,5 +953,224 @@ test('GET /auth/google returns 503 google_not_configured when Google env is miss
     await new Promise((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
+  }
+});
+
+test('GP-01: expired hand-off code is rejected and mints no session', async () => {
+  const config = googleConfig();
+  const pool = createMemoryPool();
+  const seeded = await pool.query(
+    `INSERT INTO users (email, password_hash, email_verified, google_sub) VALUES ($1, NULL, TRUE, $2) RETURNING id, email, email_verified, google_sub, created_at`,
+    ['expired@example.com', 'sub-expired']
+  );
+  const code = await storeExchangeCode(pool, { userId: seeded.rows[0].id });
+  pool._exchanges.get(hashExchangeCode(code)).expires_at = new Date(Date.now() - 1000).toISOString();
+  await assert.rejects(
+    () => consumeExchangeCode(pool, config, code),
+    (error) => error.code === 'invalid_exchange_code'
+  );
+  assert.equal(pool._sessions.size, 0);
+});
+
+test('GP-01: storing a new code removes rows expired for more than five minutes', async () => {
+  const pool = createMemoryPool();
+  const seeded = await pool.query(
+    `INSERT INTO users (email, password_hash, email_verified, google_sub) VALUES ($1, NULL, TRUE, $2) RETURNING id, email, email_verified, google_sub, created_at`,
+    ['cleanup@example.com', 'sub-cleanup']
+  );
+  const userId = seeded.rows[0].id;
+  const stale = await storeExchangeCode(pool, { userId });
+  const recent = await storeExchangeCode(pool, { userId });
+  pool._exchanges.get(hashExchangeCode(stale)).expires_at = new Date(Date.now() - 10 * 60_000).toISOString();
+  pool._exchanges.get(hashExchangeCode(recent)).expires_at = new Date(Date.now() - 60_000).toISOString();
+  await storeExchangeCode(pool, { userId });
+  assert.equal(pool._exchanges.has(hashExchangeCode(stale)), false);
+  assert.equal(pool._exchanges.has(hashExchangeCode(recent)), true);
+  assert.equal(pool._exchanges.size, 2);
+});
+
+test('GP-01: malformed or oversized codes are rejected before any database access', async () => {
+  const config = googleConfig();
+  const pool = createMemoryPool();
+  for (const bad of ['', null, 42, 'x'.repeat(513)]) {
+    await assert.rejects(
+      () => consumeExchangeCode(pool, config, bad),
+      (error) => error.code === 'invalid_exchange_code'
+    );
+  }
+  assert.equal(pool._statements.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// GP-02: PKCE (RFC 7636 S256) and client state binding
+// ---------------------------------------------------------------------------
+
+async function completedFlow(config, pool, pkce, { sub = 'sub-pkce', email = 'pkce@example.com' } = {}) {
+  const nonce = `n-${sub}`;
+  const state = await signOAuthState(config, {
+    typ: 'google_oauth_state',
+    nonce,
+    returnTo: 'https://ghost-protocol-pi.vercel.app/',
+    platform: 'web',
+    ...(pkce ? { cc: pkce.challenge, cs: pkce.clientState } : {})
+  });
+  const idToken = await signedGoogleIdToken(config, { sub, email, nonce });
+  const completed = await completeGoogleOAuth(pool, config, {
+    code: 'auth-code',
+    state,
+    fetchImpl: async () => ({ ok: true, async json() { return { id_token: idToken }; } }),
+    jwks: testJwks
+  });
+  return parseFragmentParams(completed.redirectTo);
+}
+
+test('GP-02: start requires an S256 challenge and client state', async () => {
+  const config = googleConfig();
+  const pkce = pkcePair();
+  const base = { returnTo: 'https://ghost-protocol-pi.vercel.app/' };
+  const reject = (opts) =>
+    assert.rejects(() => startGoogleOAuth(config, { ...base, ...opts }), (e) => e.code === 'invalid_pkce_request');
+  await reject({});
+  await reject({ codeChallenge: pkce.challenge, clientState: pkce.clientState });
+  await reject({ codeChallenge: pkce.verifier, codeChallengeMethod: 'plain', clientState: pkce.clientState });
+  await reject({ codeChallenge: pkce.challenge.slice(0, 42), codeChallengeMethod: 'S256', clientState: pkce.clientState });
+  await reject({ codeChallenge: `${pkce.challenge.slice(0, 42)}=`, codeChallengeMethod: 'S256', clientState: pkce.clientState });
+  await reject({ codeChallenge: pkce.challenge, codeChallengeMethod: 'S256' });
+  await reject({ codeChallenge: pkce.challenge, codeChallengeMethod: 'S256', clientState: 'short' });
+
+  const started = await startGoogleOAuth(config, {
+    ...base,
+    codeChallenge: pkce.challenge,
+    codeChallengeMethod: 'S256',
+    clientState: pkce.clientState
+  });
+  const googleState = new URL(started.url).searchParams.get('state');
+  const payload = JSON.parse(Buffer.from(googleState.split('.')[1], 'base64url').toString('utf8'));
+  assert.equal(payload.cc, pkce.challenge);
+  assert.equal(payload.cs, pkce.clientState);
+  assert.doesNotMatch(started.url, new RegExp(pkce.verifier));
+});
+
+test('GP-02: wrong, missing or malformed verifier is rejected and burns the code', async () => {
+  const config = googleConfig();
+  for (const wrong of [pkcePair().verifier, null, '', 'short', `${'a'.repeat(42)}!`]) {
+    const pool = createMemoryPool();
+    const pkce = pkcePair();
+    const fragment = await completedFlow(config, pool, pkce);
+    const code = fragment.get('google_exchange');
+    await assert.rejects(
+      () => consumeExchangeCode(pool, config, code, { codeVerifier: wrong }),
+      (e) => e.code === 'invalid_exchange_code'
+    );
+    assert.equal(pool._sessions.size, 0);
+    // The attempt consumed the code: even the right verifier cannot use it now.
+    await assert.rejects(
+      () => consumeExchangeCode(pool, config, code, { codeVerifier: pkce.verifier }),
+      (e) => e.code === 'invalid_exchange_code'
+    );
+    assert.equal(pool._sessions.size, 0);
+  }
+});
+
+test('GP-02: a code minted for one client cannot be redeemed with another client\'s verifier', async () => {
+  const config = googleConfig();
+  const pool = createMemoryPool();
+  const attacker = pkcePair();
+  const victim = pkcePair();
+  const fragment = await completedFlow(config, pool, attacker);
+  // Attack B/C: the victim's client holds its own verifier, not the attacker's.
+  await assert.rejects(
+    () => consumeExchangeCode(pool, config, fragment.get('google_exchange'), { codeVerifier: victim.verifier }),
+    (e) => e.code === 'invalid_exchange_code'
+  );
+  // Attack A: an intercepted code redeemed without any verifier.
+  const fragment2 = await completedFlow(config, pool, attacker, { sub: 'sub-2', email: 'two@example.com' });
+  await assert.rejects(
+    () => consumeExchangeCode(pool, config, fragment2.get('google_exchange')),
+    (e) => e.code === 'invalid_exchange_code'
+  );
+  assert.equal(pool._sessions.size, 0);
+});
+
+test('GP-02: redirect echoes client state, never the verifier or challenge; errors echo state too', async () => {
+  const config = googleConfig();
+  const pool = createMemoryPool();
+  const pkce = pkcePair();
+  const fragment = await completedFlow(config, pool, pkce);
+  assert.equal(fragment.get('state'), pkce.clientState);
+  assert.deepEqual([...fragment.keys()].sort(), ['google_exchange', 'state']);
+
+  const state = await signOAuthState(config, {
+    typ: 'google_oauth_state',
+    nonce: 'n-err',
+    returnTo: 'https://ghost-protocol-pi.vercel.app/',
+    platform: 'web',
+    cc: pkce.challenge,
+    cs: pkce.clientState
+  });
+  const cancelled = await completeGoogleOAuth(pool, config, { state, error: 'access_denied' });
+  const errFragment = parseFragmentParams(cancelled.redirectTo);
+  assert.equal(errFragment.get('google_error'), 'google_cancelled');
+  assert.equal(errFragment.get('state'), pkce.clientState);
+});
+
+test('GP-02: verifier comparison is constant-time', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'googleOAuth.js'), 'utf8');
+  assert.match(source, /crypto\.timingSafeEqual\(expected, actual\)/);
+  const { verifierMatchesChallenge, pkceS256 } = require('../src/services/googleOAuth');
+  const pkce = pkcePair();
+  assert.equal(pkceS256(pkce.verifier), pkce.challenge);
+  assert.equal(verifierMatchesChallenge(pkce.verifier, pkce.challenge), true);
+  assert.equal(verifierMatchesChallenge(pkcePair().verifier, pkce.challenge), false);
+});
+
+test('GP-02: GOOGLE_PKCE_REQUIRED=false is a rollback switch, not a bypass for PKCE codes', async () => {
+  const config = googleConfig({ GOOGLE_PKCE_REQUIRED: 'false' });
+  assert.equal(config.googlePkceRequired, false);
+  assert.equal(googleConfig().googlePkceRequired, true);
+
+  await startGoogleOAuth(config, { returnTo: 'https://ghost-protocol-pi.vercel.app/' });
+  await assert.rejects(
+    () => startGoogleOAuth(config, { returnTo: 'https://ghost-protocol-pi.vercel.app/', codeChallenge: 'x'.repeat(43), codeChallengeMethod: 'plain', clientState: 'c'.repeat(16) }),
+    (e) => e.code === 'invalid_pkce_request'
+  );
+
+  const pool = createMemoryPool();
+  const legacy = await completedFlow(config, pool, null, { sub: 'sub-legacy', email: 'legacy@example.com' });
+  const bundle = await consumeExchangeCode(pool, config, legacy.get('google_exchange'));
+  assert.ok(bundle.accessToken);
+
+  const pkce = pkcePair();
+  const bound = await completedFlow(config, pool, pkce, { sub: 'sub-bound', email: 'bound@example.com' });
+  await assert.rejects(
+    () => consumeExchangeCode(pool, config, bound.get('google_exchange')),
+    (e) => e.code === 'invalid_exchange_code'
+  );
+
+  // With PKCE required (default), a code stored without a challenge is refused.
+  const strict = googleConfig();
+  const pool2 = createMemoryPool();
+  const unbound = await completedFlow(strict, pool2, null, { sub: 'sub-unbound', email: 'unbound@example.com' });
+  await assert.rejects(
+    () => consumeExchangeCode(pool2, strict, unbound.get('google_exchange'), { codeVerifier: pkce.verifier }),
+    (e) => e.code === 'invalid_exchange_code'
+  );
+});
+
+test('GP-02: GET /auth/google without a challenge returns 400 invalid_pkce_request', async () => {
+  const config = googleConfig();
+  const server = http.createServer(
+    createRequestListener(config, { getPool: () => createMemoryPool(), checkDb: async () => true })
+  );
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/auth/google?platform=electron`, { redirect: 'manual' });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'invalid_pkce_request');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

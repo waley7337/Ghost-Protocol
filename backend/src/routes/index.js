@@ -64,7 +64,9 @@ function createRequestListener(config, dependencies = {}) {
     getPool: poolFactory,
     requireAuth,
     rateLimitAuth,
-    fetchImpl: dependencies.fetchImpl
+    fetchImpl: dependencies.fetchImpl,
+    // Test seam: a local JWKS instead of Google's. Production leaves it undefined.
+    googleJwks: dependencies.googleJwks
   });
 
   const me = createMeHandlers({
