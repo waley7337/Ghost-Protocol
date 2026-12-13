@@ -1,5 +1,13 @@
-# This workflow will do a clean installation of node dependencies, cache/restore them, build the source code and run tests across different versions of node
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-nodejs
+# Continuous integration for Ghost Protocol.
+#
+# Two jobs, matching the two runtimes in this repository:
+#   client  - Electron desktop + web client (root package.json)
+#   backend - Node.js API (backend/package.json) against a real PostgreSQL
+#
+# Node 22 is used because it is what actually runs this code: Electron 37 embeds
+# Node 22, the backend declares "node": ">=22", and electron-builder 26 loads an
+# ESM-only dependency (@noble/hashes 2.x) with require(), which Node 18 cannot do.
+# See docs/case-studies/CS-01-ci-electron-packaging.md.
 
 name: Node.js CI
 
@@ -9,23 +17,57 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-
+  client:
+    name: Client (lint, tests, web build, packaging check)
     runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        node-version: [18.x, 20.x, 22.x]
-        # See supported Node.js release schedule at https://nodejs.org/en/about/releases/
-
     steps:
-    - uses: actions/checkout@v4
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v4
-      with:
-        node-version: ${{ matrix.node-version }}
-        cache: 'npm'
-    - run: npm ci
-    - run: npm run build --if-present
-    - run: npm test
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - name: Web build (non-production configuration)
+        run: npm run build:web
+      - name: Desktop packaging check (unpacked and unsigned; no installers are published)
+        run: npm run build:dir
+
+  backend:
+    name: Backend (unit and PostgreSQL integration tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ghost
+          POSTGRES_PASSWORD: ghost
+          POSTGRES_DB: ghost_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ghost -d ghost_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Throwaway credentials for the ephemeral CI database container only.
+      DATABASE_URL: postgresql://ghost:ghost@localhost:5432/ghost_test
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run db:migrate
+      - run: npm test
