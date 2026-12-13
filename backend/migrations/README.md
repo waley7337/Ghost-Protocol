@@ -11,6 +11,7 @@ Deterministic SQL migrations applied by `src/db/migrate.js`.
 | `005_session_refresh_families.sql` | Refresh-token family / replacement linkage |
 | `006_google_oauth.sql` | Google `google_sub` + one-time OAuth exchange codes |
 | `007_oauth_exchanges_without_tokens.sql` | GP-01: hand-off rows keep only the hashed code, user and expiry (no tokens); revokes families whose tokens were stored by earlier versions and purges those rows |
+| `008_oauth_exchange_pkce.sql` | GP-02: `code_challenge` (RFC 7636 S256) stored with each hand-off code; redemption needs the matching verifier |
 
 Tracking table `schema_migrations` is created by the runner.
 
