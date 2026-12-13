@@ -76,12 +76,24 @@ integration('INTEGRATION: schema ownership constraints exist after migrate', asy
       [['sessions', 'profiles', 'user_progress']]
     );
 
-    assert.equal(fks.rows.length, 3);
-    for (const row of fks.rows) {
-      assert.equal(row.column_name, 'user_id');
+    // Ownership: every user-owned table references users(id) and is deleted with the user.
+    const ownership = fks.rows.filter((row) => row.column_name === 'user_id');
+    assert.deepEqual(ownership.map((row) => row.table_name).sort(), ['profiles', 'sessions', 'user_progress']);
+    for (const row of ownership) {
       assert.equal(row.foreign_table_name, 'users');
       assert.equal(row.delete_rule, 'CASCADE');
     }
+
+    // Refresh-token families (migration 005): sessions link to their parent and
+    // replacement session. Deleting one session must not cascade through the chain.
+    const family = fks.rows
+      .filter((row) => row.column_name !== 'user_id')
+      .map((row) => `${row.table_name}.${row.column_name}->${row.foreign_table_name}:${row.delete_rule}`)
+      .sort();
+    assert.deepEqual(family, [
+      'sessions.parent_session_id->sessions:SET NULL',
+      'sessions.replaced_by_session_id->sessions:SET NULL',
+    ]);
   } finally {
     await pool.end();
   }
